@@ -22,6 +22,7 @@ final class UpdateChecker {
             availableRelease = Release(version: stored.version, pageURL: url)
         }
         dismissedVersion = PreferencesStore.shared.loadDismissedUpdateVersion()
+        lastCheck = PreferencesStore.shared.loadLastUpdateCheck()
     }
 
     struct Release: Equatable, Sendable {
@@ -38,6 +39,9 @@ final class UpdateChecker {
     /// The newest known release when it is newer than the running app. Read by the launcher banner
     /// and the Settings "Updates" section.
     private(set) var availableRelease: Release?
+    /// When the last check ran, restored from `PreferencesStore` and updated by every check. Read by
+    /// the Settings "Updates" section to show the last-run and next-run times.
+    private(set) var lastCheck: Date?
     private var dismissedVersion: String?
     @ObservationIgnored private var isChecking = false
 
@@ -113,6 +117,17 @@ final class UpdateChecker {
         return now < lastCheck || now.timeIntervalSince(lastCheck) >= minInterval
     }
 
+    /// When the next automatic check is due — `isCheckDue`'s complement — for the Settings
+    /// "Next check" line. `nil` when checks are off or a check is already due now (never checked,
+    /// overdue, or the clock moved back): those run at the next launch, not at a fixed time.
+    nonisolated static func nextCheckDate(enabled: Bool, lastCheck: Date?, now: Date,
+                                          minInterval: TimeInterval = UpdateMetrics.automaticCheckInterval) -> Date? {
+        guard enabled, let lastCheck,
+              !isCheckDue(enabled: enabled, lastCheck: lastCheck, now: now, minInterval: minInterval)
+        else { return nil }
+        return lastCheck.addingTimeInterval(minInterval)
+    }
+
     // MARK: - Network
 
     var currentVersion: String? {
@@ -135,7 +150,9 @@ final class UpdateChecker {
         guard !isChecking, let current = currentVersion else { return .failed }
         isChecking = true
         defer { isChecking = false }
-        PreferencesStore.shared.saveLastUpdateCheck(Date())
+        let startedAt = Date()
+        lastCheck = startedAt
+        PreferencesStore.shared.saveLastUpdateCheck(startedAt)
         guard let release = await fetchLatest() else { return .failed }
         guard Self.isNewer(latest: release.version, than: current) else {
             availableRelease = nil

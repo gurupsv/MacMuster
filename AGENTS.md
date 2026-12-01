@@ -83,7 +83,7 @@ Native macOS app launcher: Swift 6.2 + SwiftUI/AppKit, zero external dependencie
 | Global shortcut / hot corner | `ActivationManager` (Carbon hot key + global `mouseMoved` monitor, configured by value from `SettingsAppearance.syncActivation`) → `ActivationSettingsPanel` |
 | Glass material (Classic / Liquid Glass / low-GPU) | `VisualEffectBackground` (`ContentView.swift`: `structure` decides which views exist, `rebuild` only when it changes, `refreshColors` in place) + `OverlayWindowManager.applyBackgroundColor`; Liquid Glass is `#available(macOS 26)` only |
 | Scroll-edge fade/blur/taper | `ScrollEdgeEffect` (pure curve + `.scrollEdgeEffect(active:)` modifier, applied at the end of `AppGridCell`) → `ScrollEdgeMetrics` → `SettingsAppearance.isScrollEdgeEffectActive` (off under Low-GPU glass / Reduce Motion) |
-| Update check (opt-in) | `UpdateChecker` (pure parse/compare helpers + fetch + alerts) → `updateCheckEnabled` in `SettingsAppearance` → `UpdateBannerView` (top of `ContentView`) + "Updates" section in `GeneralSettingsPanel` → "Check for Updates…" in `StatusBarManager` → `UpdateCheckerTests` |
+| Update check (opt-in) | `UpdateChecker` (pure parse/compare/schedule helpers + fetch + alerts, persisted `lastCheck` mirrored as observable state) → `updateCheckEnabled` in `SettingsAppearance` → `UpdateBannerView` (top of `ContentView`) + "Updates" section in `GeneralSettingsPanel` (status + last/next check times from `nextCheckDate`) → "Check for Updates…" in `StatusBarManager` → `UpdateCheckerTests` |
 | Backup / import | `BackupManager`, `LaunchieImporter`, `RestorePreviewPanel`, entry points in `StatusBarManager` |
 | Magic number | matching case-less enum in `Constants.swift`, with a rationale comment |
 

@@ -241,31 +241,73 @@ struct GeneralSettingsPanel: View {
     @State private var isRefreshing = false
     @State private var showRefreshConfirmation = false
     
-    /// Result of the last update check, so the Updates section answers "is there one?" without
-    /// waiting for the launcher banner.
+    /// Result of the last update check plus when it last ran and when it runs again, so the Updates
+    /// section answers "is there one, and when does this happen?" without waiting for the banner.
     @ViewBuilder
-    private func updateStatusRow() -> some View {
+    private func updateStatusSection(enabled: Bool) -> some View {
         let checker = UpdateChecker.shared
-        HStack(spacing: 8) {
-            if let release = checker.availableRelease {
-                Image(systemName: "arrow.down.circle.fill").foregroundStyle(Color.accentColor)
-                Text("MacMuster \(release.version) is available")
-                    .font(.system(size: 13, weight: .medium))
-                Spacer()
-                Button("View Release") { checker.openReleasePage() }
-            } else {
-                Image(systemName: "checkmark.circle").foregroundStyle(.secondary)
-                Text(PreferencesStore.shared.loadLastUpdateCheck() == nil
-                     ? String(localized: "Not checked yet")
-                     : String(localized: "You're up to date"))
-                    .font(.system(size: 13))
-                    .foregroundStyle(.secondary)
-                Spacer()
+        VStack(alignment: .leading, spacing: SettingsLayoutMetrics.labelSpacing) {
+            // Availability is only meaningful while automatic checks are on; the schedule lines
+            // below stay visible either way, so "last checked" is still answerable when off.
+            if enabled {
+                HStack(spacing: 8) {
+                    if let release = checker.availableRelease {
+                        Image(systemName: "arrow.down.circle.fill").foregroundStyle(Color.accentColor)
+                        Text("MacMuster \(release.version) is available")
+                            .font(.system(size: 13, weight: .medium))
+                        Spacer()
+                        Button("View Release") { checker.openReleasePage() }
+                    } else {
+                        Image(systemName: "checkmark.circle").foregroundStyle(.secondary)
+                        Text(checker.lastCheck == nil
+                             ? String(localized: "Not checked yet")
+                             : String(localized: "You're up to date"))
+                            .font(.system(size: 13))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                    }
+                }
+
+                Divider()
+            }
+
+            updateScheduleRow(title: "Last checked") {
+                if let lastCheck = checker.lastCheck {
+                    Text(lastCheck, format: .relative(presentation: .named))
+                } else {
+                    Text("Never")
+                }
+            }
+
+            updateScheduleRow(title: "Next check") {
+                // A due check (never run, overdue, clock moved back) runs at the next launch
+                // instead of at a scheduled time.
+                let nextCheck = UpdateChecker.nextCheckDate(enabled: enabled,
+                                                            lastCheck: checker.lastCheck,
+                                                            now: Date())
+                if let nextCheck {
+                    Text(nextCheck, format: .relative(presentation: .named))
+                } else {
+                    Text(enabled ? String(localized: "At next launch") : String(localized: "Off"))
+                }
             }
         }
         .padding(SettingsLayoutMetrics.sectionContentPadding)
         .background(Color(nsColor: .textBackgroundColor))
         .cornerRadius(SettingsLayoutMetrics.sectionContentCornerRadius)
+    }
+
+    /// One "label — value" line of the update schedule.
+    private func updateScheduleRow<Value: View>(title: LocalizedStringKey,
+                                                @ViewBuilder value: () -> Value) -> some View {
+        HStack(spacing: 8) {
+            Text(title)
+                .font(.system(size: 13))
+                .foregroundStyle(.secondary)
+            Spacer()
+            value()
+                .font(.system(size: 13))
+        }
     }
 
     var body: some View {
@@ -325,9 +367,7 @@ struct GeneralSettingsPanel: View {
                 .background(Color(nsColor: .textBackgroundColor))
                 .cornerRadius(SettingsLayoutMetrics.sectionContentCornerRadius)
 
-                if settings.updateCheckEnabled {
-                    updateStatusRow()
-                }
+                updateStatusSection(enabled: settings.updateCheckEnabled)
             }
 
             // Launch Animation section

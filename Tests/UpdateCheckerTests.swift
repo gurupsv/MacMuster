@@ -69,6 +69,77 @@ final class UpdateCheckerTests: XCTestCase {
         XCTAssertTrue(UpdateChecker.isCheckDue(enabled: true, lastCheck: now.addingTimeInterval(3600), now: now))
     }
 
+    func testNextCheckDateOnlyWhenNotDue() {
+        let now = Date()
+        let justChecked = now.addingTimeInterval(-3600)
+        // Off, never checked, overdue, and clock-moved-back all run at the next launch, not at a time.
+        XCTAssertNil(UpdateChecker.nextCheckDate(enabled: false, lastCheck: justChecked, now: now))
+        XCTAssertNil(UpdateChecker.nextCheckDate(enabled: true, lastCheck: nil, now: now))
+        XCTAssertNil(UpdateChecker.nextCheckDate(enabled: true, lastCheck: now.addingTimeInterval(-90_000), now: now))
+        XCTAssertNil(UpdateChecker.nextCheckDate(enabled: true, lastCheck: now.addingTimeInterval(3600), now: now))
+        // Otherwise the next check lands one interval after the last one.
+        XCTAssertEqual(UpdateChecker.nextCheckDate(enabled: true, lastCheck: justChecked, now: now),
+                       justChecked.addingTimeInterval(UpdateMetrics.automaticCheckInterval))
+    }
+
+    // MARK: - Settings schedule (issue #8: "Last checked" / "Next check")
+
+    /// Pins the boundary the Settings "Next check" row depends on. `isCheckDue` treats a check as due
+    /// at *exactly* one interval (`>=`), so at that instant there is no future time left to show and
+    /// the row must fall back to "At next launch" rather than a zero/negative countdown.
+    func testNextCheckDateIsNilExactlyOneIntervalAfterLastCheck() {
+        let now = Date()
+        let boundary = now.addingTimeInterval(-UpdateMetrics.automaticCheckInterval)
+        XCTAssertTrue(UpdateChecker.isCheckDue(enabled: true, lastCheck: boundary, now: now))
+        XCTAssertNil(UpdateChecker.nextCheckDate(enabled: true, lastCheck: boundary, now: now))
+
+        // One second inside the interval the schedule is still answerable.
+        let inside = now.addingTimeInterval(-UpdateMetrics.automaticCheckInterval + 1)
+        XCTAssertEqual(UpdateChecker.nextCheckDate(enabled: true, lastCheck: inside, now: now),
+                       inside.addingTimeInterval(UpdateMetrics.automaticCheckInterval))
+    }
+
+    /// The row must derive its time from the injected interval, so the display cannot drift from the
+    /// cadence actually used to trigger checks (a second hard-coded constant would show a stale time).
+    func testNextCheckDateHonoursInjectedInterval() {
+        let now = Date()
+        let lastCheck = now.addingTimeInterval(-30)
+        XCTAssertEqual(UpdateChecker.nextCheckDate(enabled: true, lastCheck: lastCheck, now: now, minInterval: 60),
+                       lastCheck.addingTimeInterval(60))
+        XCTAssertNil(UpdateChecker.nextCheckDate(enabled: true, lastCheck: now.addingTimeInterval(-60),
+                                                 now: now, minInterval: 60))
+    }
+
+    /// "Last checked" renders the persisted stamp, so the stored value must survive the
+    /// `Double` round-trip as the exact instant that was saved (a truncated value would misreport
+    /// the time, e.g. minutes of drift).
+    func testLastUpdateCheckRoundTripsForDisplay() {
+        let stamped = Date(timeIntervalSince1970: 1_700_000_000.5)
+        PreferencesStore.shared.saveLastUpdateCheck(stamped)
+        XCTAssertEqual(PreferencesStore.shared.loadLastUpdateCheck(), stamped)
+    }
+
+    /// Every label and fallback rendered by `GeneralSettingsPanel.updateStatusSection` must exist in
+    /// the checked-in catalog (AGENTS.md, definition of done #4). The catalog is parsed from disk
+    /// rather than via `String(localized:)` because under `swift test` the main bundle carries no
+    /// SPM-processed resources, so a missing key would look identical to a present one.
+    func testUpdateScheduleLabelsExistInStringCatalog() throws {
+        let data = try Data(contentsOf: stringCatalogURL)
+        let catalog = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let strings = try XCTUnwrap(catalog["strings"] as? [String: Any], "catalog has no 'strings' table")
+        let labels = ["Last checked", "Next check", "Never", "At next launch", "Off"]
+        XCTAssertEqual(labels.filter { strings[$0] == nil }, [],
+                       "Missing Localizable.xcstrings entries for the update schedule rows")
+    }
+
+    /// The checked-in string catalog, located from this source file so the suite is portable.
+    private var stringCatalogURL: URL {
+        URL(fileURLWithPath: #filePath)          // .../Tests/UpdateCheckerTests.swift
+            .deletingLastPathComponent()        // .../Tests
+            .deletingLastPathComponent()        // repo root
+            .appendingPathComponent("Sources/MacMuster/Resources/Localizable.xcstrings")
+    }
+
     // MARK: - Banner state
 
     func testBannerHiddenWhenOptedOut() {
