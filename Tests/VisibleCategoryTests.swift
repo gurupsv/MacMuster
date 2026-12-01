@@ -22,14 +22,6 @@ final class VisibleCategoryTests: XCTestCase {
         RecentAppsTracker.shared.clearHistory()
     }
 
-    nonisolated func clearAllUserDefaultsState() {
-        for key in ["appFolders", "hiddenAppPaths", "customDirectories", "currentFolderId",
-                    "customOrder", "sortOption", "showFoldersFirst", "recentAppLaunchTimes",
-                    "appLaunchCounts", "showHiddenApps", "recentAppsEnabled"] {
-            UserDefaults.standard.removeObject(forKey: key)
-        }
-    }
-
     // MARK: - Tab visibility
 
     func testLaunchHistoryTabsAreOfferedWhenRecentAppsIsOn() {

@@ -42,15 +42,6 @@ final class CategoryFilterTests: XCTestCase {
         RecentAppsTracker.shared.clearHistory()
     }
 
-    nonisolated func clearAllUserDefaultsState() {
-        for key in ["appFolders", "hiddenAppPaths", "customDirectories", "customDirectoryBookmarks",
-                    "currentFolderId", "customOrder", "sortOption", "showFoldersFirst",
-                    "recentAppLaunchTimes", "appLaunchCounts", "showHiddenApps",
-                    "recentAppsEnabled"] {
-            UserDefaults.standard.removeObject(forKey: key)
-        }
-    }
-
     private func app(_ name: String, path: String, installed: Date = Date()) -> Application {
         Application(id: path, name: name, path: path, icon: nil,
                     installationDate: installed, isFolder: false, containedApps: nil)

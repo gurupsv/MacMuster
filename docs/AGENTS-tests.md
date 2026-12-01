@@ -5,7 +5,7 @@ Root rules live in [`../AGENTS.md`](../AGENTS.md); this file is the test-specifi
 - **XCTest only.** Each file: `import XCTest` + `@testable import MacMuster`; `@MainActor final class XxxTests: XCTestCase`. Naming `test<Behavior><Condition>`; group with `// MARK: -`.
 - **No mocks or protocols.** Extract pure units (`nonisolated static` helpers, `internal` members) and test those.
 - **Shared global state — know the side effects:**
-  - Tests use `UserDefaults.standard` and reset keys via a per-file `clearAllUserDefaultsState()` (the key list is duplicated per file — extend every copy when you add a key).
+  - Tests use `UserDefaults.standard` and reset keys with `clearAllUserDefaultsState()`, which clears the single list in `Tests/TestDefaults.swift`. Add a key there when `PreferencesStore` gains one.
   - Tests use the **real** `~/Library/Caches/MacMuster/icons-v4` and call `IconCacheManager.shared.clearAll()`, so a test run wipes the installed app's icon cache (it rebuilds on next launch).
   - Singletons are shared, so suites are not parallel-safe: never run `swift test --parallel`.
 - **Environment-dependent tests** use `/System/Applications/Calculator.app` and `XCTSkip` when it is absent — a skip is not a pass; report it. Stock apps live under `/System/Applications` (e.g. `Utilities/Terminal.app`), not `/Applications`; a guard on a path that no longer exists silently turns a test into a permanent skip, so check skips against the real filesystem.

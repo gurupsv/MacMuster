@@ -22,33 +22,6 @@ final class OverlayWindowManagerTests: XCTestCase {
         appModel = nil
     }
 
-    nonisolated func clearAllUserDefaultsState() {
-        UserDefaults.standard.removeObject(forKey: "appFolders")
-        UserDefaults.standard.removeObject(forKey: "hiddenAppPaths")
-        UserDefaults.standard.removeObject(forKey: "customDirectories")
-        UserDefaults.standard.removeObject(forKey: "customDirectoryBookmarks")
-        UserDefaults.standard.removeObject(forKey: "currentFolderId")
-        UserDefaults.standard.removeObject(forKey: "customOrder")
-        UserDefaults.standard.removeObject(forKey: "sortOption")
-        UserDefaults.standard.removeObject(forKey: "columnCount")
-        UserDefaults.standard.removeObject(forKey: "iconSize")
-        UserDefaults.standard.removeObject(forKey: "refreshInterval")
-        UserDefaults.standard.removeObject(forKey: "fontFamily")
-        UserDefaults.standard.removeObject(forKey: "fontSize")
-        UserDefaults.standard.removeObject(forKey: "fontWeight")
-        UserDefaults.standard.removeObject(forKey: "glowEnabled")
-        UserDefaults.standard.removeObject(forKey: "glowColor")
-        UserDefaults.standard.removeObject(forKey: "glowIntensity")
-        UserDefaults.standard.removeObject(forKey: "glowWidth")
-        UserDefaults.standard.removeObject(forKey: "overlayOpacity")
-        UserDefaults.standard.removeObject(forKey: "showFoldersFirst")
-        UserDefaults.standard.removeObject(forKey: "hasShownLauncher")
-        UserDefaults.standard.removeObject(forKey: "recentAppsEnabled")
-        UserDefaults.standard.removeObject(forKey: "pressFeedbackEnabled")
-        UserDefaults.standard.removeObject(forKey: "recentAppLaunchTimes")
-        UserDefaults.standard.removeObject(forKey: "appLaunchCounts")
-    }
-
     // MARK: - Launch animation
 
     /// The launcher draws edge to edge, so its hosting view must never apply a safe area. Window

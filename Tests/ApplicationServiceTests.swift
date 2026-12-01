@@ -14,11 +14,6 @@ final class ApplicationServiceTests: XCTestCase {
         RecentAppsTracker.shared.clearHistory()
     }
 
-    nonisolated func clearAllUserDefaultsState() {
-        UserDefaults.standard.removeObject(forKey: "recentAppLaunchTimes")
-        UserDefaults.standard.removeObject(forKey: "appLaunchCounts")
-    }
-
     /// Polls instead of sleeping a fixed interval: `openApplication` completion latency varies
     /// widely on loaded CI runners (0.77 s observed vs. a 100 ms fixed wait).
     private func waitUntil(timeout: TimeInterval = 5, _ condition: () -> Bool) async throws {

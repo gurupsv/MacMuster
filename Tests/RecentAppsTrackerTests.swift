@@ -16,11 +16,6 @@ final class RecentAppsTrackerTests: XCTestCase {
         RecentAppsTracker.shared.clearHistory()
     }
 
-    nonisolated func clearAllUserDefaultsState() {
-        UserDefaults.standard.removeObject(forKey: "recentAppLaunchTimes")
-        UserDefaults.standard.removeObject(forKey: "appLaunchCounts")
-    }
-
     // MARK: - Launch Recording
 
     func testRecordAppLaunchUpdatesTimestamp() {

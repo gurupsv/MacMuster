@@ -32,16 +32,6 @@ final class AppIconViewTests: XCTestCase {
         appModel = nil
     }
 
-    nonisolated func clearAllUserDefaultsState() {
-        let keys = [
-            "appFolders", "hiddenAppPaths", "customDirectories", "customDirectoryBookmarks",
-            "currentFolderId", "customOrder", "sortOption", "columnCount"
-        ]
-        for key in keys {
-            UserDefaults.standard.removeObject(forKey: key)
-        }
-    }
-
     /// The exact scenario that shipped blank: a cell constructed while `app.icon == nil`, and the
     /// model loading a real icon for that same path afterwards — without ever handing this cell a
     /// fresh `Application` value.

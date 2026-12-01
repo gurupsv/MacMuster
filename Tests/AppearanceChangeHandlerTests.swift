@@ -17,21 +17,6 @@ final class AppearanceChangeHandlerTests: XCTestCase {
         library = nil
     }
 
-    nonisolated func clearAllUserDefaultsState() {
-        let keys = [
-            "appFolders", "hiddenAppPaths", "customDirectories", "customDirectoryBookmarks",
-            "currentFolderId", "customOrder", "sortOption", "columnCount", "iconSize",
-            "refreshInterval", "fontFamily", "fontSize", "fontWeight", "glowEnabled",
-            "glowColor", "glowIntensity", "glowWidth", "overlayOpacity", "showFoldersFirst",
-            "hasShownLauncher", "recentAppsEnabled", "pressFeedbackEnabled",
-            "recentAppLaunchTimes", "appLaunchCounts", "presentationMode", "tintColor",
-            "tintStrength", "showHiddenApps"
-        ]
-        for key in keys {
-            UserDefaults.standard.removeObject(forKey: key)
-        }
-    }
-
     // MARK: - Icon Refresh on Appearance Change
 
     func testHandleAppearanceChangeNilsAllAppIcons() async {

@@ -20,21 +20,6 @@ final class LibraryScanStateDirectoryChangeTests: XCTestCase {
         library = nil
     }
 
-    nonisolated func clearAllUserDefaultsState() {
-        let keys = [
-            "appFolders", "hiddenAppPaths", "customDirectories", "customDirectoryBookmarks",
-            "currentFolderId", "customOrder", "sortOption", "columnCount", "iconSize",
-            "refreshInterval", "fontFamily", "fontSize", "fontWeight", "glowEnabled",
-            "glowColor", "glowIntensity", "glowWidth", "overlayOpacity", "showFoldersFirst",
-            "hasShownLauncher", "recentAppsEnabled", "pressFeedbackEnabled",
-            "recentAppLaunchTimes", "appLaunchCounts", "presentationMode", "tintColor",
-            "tintStrength", "showHiddenApps"
-        ]
-        for key in keys {
-            UserDefaults.standard.removeObject(forKey: key)
-        }
-    }
-
     /// A real, owned, non-symlinked directory under the system temp dir — `isValidCustomDirectory`
     /// rejects symlinks, and the raw temp path resolves through one on macOS (`/var` → `/private/var`).
     private func makeTestDirectory() -> String {

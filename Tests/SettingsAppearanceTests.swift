@@ -12,14 +12,6 @@ final class SettingsAppearanceTests: XCTestCase {
         clearAllUserDefaultsState()
     }
 
-    nonisolated func clearAllUserDefaultsState() {
-        UserDefaults.standard.removeObject(forKey: "launchMode")
-        UserDefaults.standard.removeObject(forKey: "recentAppLaunchTimes")
-        UserDefaults.standard.removeObject(forKey: "appLaunchCounts")
-        UserDefaults.standard.removeObject(forKey: "showHiddenApps")
-        UserDefaults.standard.removeObject(forKey: "refreshInterval")
-    }
-
     // MARK: - Bulk load applies side effects once (PERF-8)
 
     private func persistActivationSettings(enabled: Bool) {
