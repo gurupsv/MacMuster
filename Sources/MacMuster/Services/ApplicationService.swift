@@ -20,6 +20,15 @@ class ApplicationService {
     ///   - appModel: if provided, records the launch in completion handler
     ///   - onComplete: called on the main actor when LaunchServices returns, with `true` if successful
     func launchApplication(at path: String, appModel: AppModel? = nil, onComplete: @escaping @MainActor (Bool) -> Void = { _ in }) {
+        // LaunchServices reports a missing bundle through the completion handler *and* puts up its own
+        // "application can't be opened" alert. An app uninstalled since the last scan would show that
+        // alert to the user, and the unit tests that launch nonexistent paths showed one per test run.
+        // A single `stat` on the bundle path avoids both.
+        guard FileManager.default.fileExists(atPath: path) else {
+            Task { @MainActor in onComplete(false) }
+            return
+        }
+
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = true
 

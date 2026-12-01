@@ -59,13 +59,14 @@ final class ApplicationScannerTests: XCTestCase {
     // MARK: - Dedup Across Directories
 
     func testScanDirectoriesDedupeSameAppInTwoDirectories() throws {
-        // /Applications/Utilities contains Terminal.app, and /Applications also contains
-        // Terminal.app (via symlink or direct). Without dedup, Terminal would appear twice.
-        // Test the dedup logic with a real app that exists in multiple scan paths.
-        guard FileManager.default.fileExists(atPath: "/Applications/Utilities/Terminal.app") else {
-            throw XCTSkip("Terminal.app not found in /Applications/Utilities")
+        // Terminal.app lives in /System/Applications/Utilities (it moved out of /Applications/Utilities
+        // when the system apps went onto the read-only system volume). Scanning /System/Applications
+        // recurses into Utilities, so listing both directories reaches the same bundle twice.
+        // Without dedup, Terminal would appear twice.
+        guard FileManager.default.fileExists(atPath: "/System/Applications/Utilities/Terminal.app") else {
+            throw XCTSkip("Terminal.app not found in /System/Applications/Utilities")
         }
-        let result = ApplicationScanner.shared.scanDirectories(directories: ["/Applications", "/Applications/Utilities"])
+        let result = ApplicationScanner.shared.scanDirectories(directories: ["/System/Applications", "/System/Applications/Utilities"])
         let terminalCount = result.apps.filter { $0.path.contains("Terminal.app") }.count
         XCTAssertEqual(terminalCount, 1, "Terminal.app should appear exactly once despite being in two scan directories")
     }
@@ -73,12 +74,12 @@ final class ApplicationScannerTests: XCTestCase {
     func testScanDirectoriesDedupeByResolvedPath() throws {
         // If a path resolves to the same canonical path via symlink, it should dedupe.
         // Use two paths that resolve to the same real app.
-        guard FileManager.default.fileExists(atPath: "/Applications/Utilities/Terminal.app") else {
-            throw XCTSkip("Terminal.app not found")
+        guard FileManager.default.fileExists(atPath: "/System/Applications/Utilities/Terminal.app") else {
+            throw XCTSkip("Terminal.app not found in /System/Applications/Utilities")
         }
         let result = ApplicationScanner.shared.scanDirectories(directories: [
-            "/Applications/Utilities",
-            "/Applications",
+            "/System/Applications/Utilities",
+            "/System/Applications",
         ])
         let terminalPaths = result.apps.filter { $0.path.contains("Terminal.app") }.map { $0.path }
         XCTAssertEqual(terminalPaths.count, 1, "Terminal.app should dedupe to a single path")

@@ -768,6 +768,66 @@
     },
     "Education & Reference" : {
       "extractionState" : "manual"
+    },
+    ", recently updated" : {
+      "extractionState" : "manual"
+    },
+    ", running" : {
+      "extractionState" : "manual"
+    },
+    "Applies to every display. If macOS already assigns an action to this corner in System Settings, both will fire." : {
+      "extractionState" : "manual"
+    },
+    "Backup & Restore" : {
+      "extractionState" : "manual"
+    },
+    "Corner" : {
+      "extractionState" : "manual"
+    },
+    "Fade apps at scroll edges" : {
+      "extractionState" : "manual"
+    },
+    "Folders imported from Launchie successfully." : {
+      "extractionState" : "manual"
+    },
+    "Glass Style" : {
+      "extractionState" : "manual"
+    },
+    "Import Complete" : {
+      "extractionState" : "manual"
+    },
+    "Include ⌘, ⌃ or ⌥. Press Esc to cancel recording." : {
+      "extractionState" : "manual"
+    },
+    "Low-GPU glass" : {
+      "extractionState" : "manual"
+    },
+    "Open MacMuster by resting the pointer in a screen corner" : {
+      "extractionState" : "manual"
+    },
+    "Open MacMuster with a global shortcut" : {
+      "extractionState" : "manual"
+    },
+    "Record shortcut" : {
+      "extractionState" : "manual"
+    },
+    "Replaces the live background blur with a flat translucent fill. Uses less GPU, especially on large or multiple displays." : {
+      "extractionState" : "manual"
+    },
+    "Rows blur, shrink and fade as they scroll out of view. Turned off automatically by Low-GPU glass and Reduce Motion." : {
+      "extractionState" : "manual"
+    },
+    "Save your folders, layout, and settings to a file, or restore them from a previous backup. Restoring also accepts a settings export from Launchie." : {
+      "extractionState" : "manual"
+    },
+    "Shortcut" : {
+      "extractionState" : "manual"
+    },
+    "The selected file is not a valid MacMuster or Launchie backup." : {
+      "extractionState" : "manual"
+    },
+    "This shortcut is unavailable — another app may be using it." : {
+      "extractionState" : "manual"
     }
   },
   "version" : "1.0"
