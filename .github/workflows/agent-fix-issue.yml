@@ -110,12 +110,12 @@ jobs:
       # Joins the tailnet as an ephemeral node so the agent can reach private endpoints (e.g. a self-hosted
       # OPENAI_BASE_URL). Needs the secrets TS_OAUTH_CLIENT_ID and TS_OAUTH_SECRET (an OAuth client with the
       # auth_keys scope that owns tag:ci); the node is removed automatically once the runner goes offline.
-      - name: Connect to Tailscale
-        uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4.4.0
-        with:
-          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
-          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
-          tags: tag:ci
+      # - name: Connect to Tailscale
+      #   uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4.4.0
+      #   with:
+      #     oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+      #     oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+      #     tags: tag:ci
 
       - name: Record the base commit
         id: base
