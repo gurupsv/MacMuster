@@ -11,7 +11,7 @@ Area detail lives in `docs/`. Open the file for the area you are touching:
 | [`docs/AGENTS-localization.md`](docs/AGENTS-localization.md) | Adding or changing any user-visible text |
 | [`docs/AGENTS-tests.md`](docs/AGENTS-tests.md) | Writing or debugging tests |
 | [`docs/AGENTS-services.md`](docs/AGENTS-services.md) | Working in `Sources/MacMuster/Services/` |
-| [`docs/AGENTS-release.md`](docs/AGENTS-release.md) | Reading build scripts, CI, secrets, or the release flow |
+| [`docs/AGENTS-release.md`](docs/AGENTS-release.md) | Reading build scripts, CI, secrets, the release flow, or the issue-fix agent workflow |
 
 ## Critical rules (read these even if you read nothing else)
 
@@ -153,7 +153,7 @@ Resources/                          # Bundle resources, copied only via the BUND
 MacMuster.xcassets/                 # App icon variants (actool-compiled by build scripts)
 Tests/                              # XCTest suites, one file per area — see docs/AGENTS-tests.md
 docs/                               # AGENTS-*.md area detail (see the table at the top)
-.github/workflows/                  # swift.yml (CI), release.yml (tag release), release.md (runbook)
+.github/workflows/                  # swift.yml (CI), release.yml (tag release), release.md (runbook), agent-fix-issue.yml (label-triggered agent PRs)
 entitlements.plist                  # user-data (SMAppService) + accessibility; NO sandbox
 version.txt                         # Release version — single source of truth
 ```
@@ -219,7 +219,7 @@ Full conventions are in [`docs/AGENTS-tests.md`](docs/AGENTS-tests.md). The esse
 - **Untrusted input**: backup files, Launchie exports, app bundles' `Info.plist`/names, and FSEvents paths are validated in code (critical rule 10).
 - **Reporting vulnerabilities**: do not open public issues or PRs describing an exploitable flaw. Report it privately through the repository's GitHub *Security → Report a vulnerability* page (`gurupsv/MacMuster`). Agents: surface a suspected vulnerability to the user instead of filing anything.
 
-Secrets and the supply-chain rules are in [`docs/AGENTS-release.md`](docs/AGENTS-release.md).
+Secrets, the supply-chain rules and the issue-fix agent workflow (its guard and keys) are in [`docs/AGENTS-release.md`](docs/AGENTS-release.md).
 
 ## Coding conventions
 

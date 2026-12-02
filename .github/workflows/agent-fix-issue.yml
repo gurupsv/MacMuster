@@ -1,0 +1,279 @@
+name: Agent - fix issue
+
+# Runs the developer -> test-automator -> code-reviewer agent on an issue when a maintainer applies the label
+# `agent:fix` (or manually: Actions -> "Agent - fix issue" -> Run workflow).
+# One file, identical everywhere: the canonical copy is integrations/github-issues/agent-fix-issue.yml in the agent
+# repository (AGENT_REPO), next to SETUP.md (the setup guide). Each repository that uses it carries a byte-identical copy
+# at .github/workflows/agent-fix-issue.yml. Change the canonical file, copy it over, and `diff` the two to check.
+#
+# Required repository VARIABLES : AGENT_REPO (owner/name of the private repo holding the agent),
+#                                 AGENT_MODEL (e.g. openai:gpt-4.1)
+# Required repository SECRETS   : AGENT_REPO_TOKEN (fine-grained PAT, read-only "Contents" on AGENT_REPO),
+#                                 OPENAI_API_KEY and/or ANTHROPIC_API_KEY
+# Optional variables            : OPENAI_BASE_URL, AGENT_RUNNER (default macos-latest), AGENT_MAX_TOKENS,
+#                                 AGENT_MAX_MINUTES, AGENT_MAX_TOOL_CALLS, AGENT_LLM_RETRIES,
+#                                 LANGFUSE_BASE_URL (+ secrets LANGFUSE_PUBLIC_KEY / LANGFUSE_SECRET_KEY)
+# Optional secret               : AGENT_PR_TOKEN (PAT or app token; PRs opened with it trigger your normal CI -
+#                                 PRs opened with the default GITHUB_TOKEN do not)
+#
+# Security shape: the issue text is attacker-controlled, so
+#   * only a maintainer can start a run (applying a label needs triage access),
+#   * the job that runs the model (run-agent) has READ-ONLY permissions, no persisted git credentials, and the
+#     GitHub token is only present in the step that fetches the issue,
+#   * the job that can write (publish) never executes anything the agent produced: a hard-coded guard refuses any
+#     patch that touches protected paths (.github/**, *.yml, Swift package manifests, build scripts, entitlements,
+#     version.txt), adds symlinks, binaries, executables or mode changes, or uses quoted file names. Only then does it
+#     apply the patch, push a fresh fix/ branch, open a PR and post neutralized text. The list is not configurable on purpose.
+#   * the LLM and Langfuse keys exist only in the run-agent step's environment, and the agent's shell and git calls run
+#     with an allowlisted environment (see the note on that step). Still use dedicated, spend-capped keys.
+
+on:
+  issues:
+    types: [labeled]
+  workflow_dispatch:
+    inputs:
+      issue_number:
+        description: Issue number to work on
+        required: true
+        type: number
+
+permissions: {}
+
+concurrency:
+  group: agent-issue-${{ github.event.issue.number || inputs.issue_number }}
+  cancel-in-progress: false
+
+env:
+  ISSUE_NUMBER: ${{ github.event.issue.number || inputs.issue_number }}
+  ISSUE_REPO: ${{ github.repository }}
+  RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+jobs:
+  announce:
+    if: github.event_name == 'workflow_dispatch' || (github.event.label.name == 'agent:fix' && github.event.issue.state == 'open')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    outputs:
+      comment_id: ${{ steps.post.outputs.comment_id }}
+    steps:
+      - name: Validate configuration
+        env:
+          AGENT_REPO: ${{ vars.AGENT_REPO }}
+          AGENT_MODEL: ${{ vars.AGENT_MODEL }}
+        run: |
+          [[ "$ISSUE_NUMBER" =~ ^[0-9]+$ ]] || { echo "::error::Issue number must be numeric"; exit 1; }
+          [ -n "$AGENT_REPO" ] || { echo "::error::Set the repository variable AGENT_REPO (owner/name of the agent repo)"; exit 1; }
+          [ -n "$AGENT_MODEL" ] || { echo "::error::Set the repository variable AGENT_MODEL (e.g. openai:gpt-4.1)"; exit 1; }
+
+      - name: Tell the issue that the agent started
+        id: post
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          body=$(printf '%s\n## 🤖 Agent started ([workflow run](%s))\n\nInvestigating, fixing, writing tests, then code review. This comment will be updated with the result.' '<!-- coding-agent:run -->' "$RUN_URL")
+          id=$(jq -n --arg body "$body" '{body: $body}' | gh api --method POST "repos/$ISSUE_REPO/issues/$ISSUE_NUMBER/comments" --input - --jq .id)
+          echo "comment_id=$id" >> "$GITHUB_OUTPUT"
+          gh api --method POST "repos/$ISSUE_REPO/issues/$ISSUE_NUMBER/labels" -f 'labels[]=agent:working' > /dev/null || true
+          for l in agent%3Adone agent%3Aneeds-attention; do
+            gh api --method DELETE "repos/$ISSUE_REPO/issues/$ISSUE_NUMBER/labels/$l" > /dev/null 2>&1 || true
+          done
+
+  run-agent:
+    needs: announce
+    runs-on: ${{ vars.AGENT_RUNNER || 'macos-latest' }}
+    timeout-minutes: 75
+    permissions:
+      contents: read
+      issues: read
+    outputs:
+      base_sha: ${{ steps.base.outputs.sha }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          path: repo
+          persist-credentials: false
+
+      - name: Check out the agent (private repo with the code)
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          repository: ${{ vars.AGENT_REPO }}
+          token: ${{ secrets.AGENT_REPO_TOKEN }}
+          path: agent
+          persist-credentials: false
+
+      - name: Record the base commit
+        id: base
+        run: echo "sha=$(git -C repo rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install the agent
+        run: pip install -r agent/requirements.txt
+
+      - name: Fetch the issue (the only step that receives a GitHub token)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: PYTHONPATH=agent python -m framework.github_issues fetch --repo "$ISSUE_REPO" --issue "$ISSUE_NUMBER" --out issue.json
+
+      - name: Pre-build so the agent's builds are incremental
+        continue-on-error: true
+        working-directory: repo
+        run: |
+          swift --version
+          swift build --build-tests
+
+      - name: Run the agent
+        continue-on-error: true
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_BASE_URL: ${{ vars.OPENAI_BASE_URL }}
+          LANGFUSE_PUBLIC_KEY: ${{ secrets.LANGFUSE_PUBLIC_KEY }}
+          LANGFUSE_SECRET_KEY: ${{ secrets.LANGFUSE_SECRET_KEY }}
+          LANGFUSE_BASE_URL: ${{ vars.LANGFUSE_BASE_URL }}
+          AGENT_MODEL: ${{ vars.AGENT_MODEL }}
+          AGENT_MAX_TOKENS: ${{ vars.AGENT_MAX_TOKENS }}
+          AGENT_MAX_MINUTES: ${{ vars.AGENT_MAX_MINUTES }}
+          AGENT_MAX_TOOL_CALLS: ${{ vars.AGENT_MAX_TOOL_CALLS }}
+          AGENT_LLM_RETRIES: ${{ vars.AGENT_LLM_RETRIES }}
+          AGENT_SHELL_TIMEOUT: "900"
+        run: |
+          # The keys above are in the Python process's environment. Commands the agent runs do NOT inherit them: the agent's
+          # shell and its git calls get an allowlisted environment (framework/envsafe.py, tested in tests/test_tools.py). Still use a
+          # dedicated, spend-capped key: the allowlist is not a sandbox (a process of the same user can read the parent's environment).
+          # An unset secret/variable arrives as an empty string; the SDKs treat "" as a real value, so unset it.
+          for v in OPENAI_API_KEY ANTHROPIC_API_KEY OPENAI_BASE_URL LANGFUSE_PUBLIC_KEY LANGFUSE_SECRET_KEY LANGFUSE_BASE_URL; do [ -n "${!v}" ] || unset "$v"; done
+          python agent/main.py --repo repo --issue-file issue.json --out-dir out \
+            --model "$AGENT_MODEL" \
+            --max-tokens "${AGENT_MAX_TOKENS:-4000000}" \
+            --max-minutes "${AGENT_MAX_MINUTES:-50}" \
+            --max-tool-calls "${AGENT_MAX_TOOL_CALLS:-500}" \
+            --llm-retries "${AGENT_LLM_RETRIES:-5}"
+
+      - name: Upload the result (report + patch)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: agent-out
+          path: out/
+          retention-days: 7
+          if-no-files-found: warn
+
+  publish:
+    needs: [announce, run-agent]
+    if: ${{ always() && needs.announce.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Check out the repository at the commit the agent started from
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ needs.run-agent.outputs.base_sha || github.sha }}
+          token: ${{ secrets.AGENT_PR_TOKEN || github.token }}
+
+      - name: Check out the agent
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          repository: ${{ vars.AGENT_REPO }}
+          token: ${{ secrets.AGENT_REPO_TOKEN }}
+          path: agent
+          persist-credentials: false
+
+      - name: Download the agent's result
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: agent-out
+          path: out
+
+      - name: Refuse a patch that touches protected paths or adds links, binaries or mode changes
+        id: guard
+        run: |
+          patch=out/patch.diff
+          [ -f "$patch" ] || { echo "No patch to check."; exit 0; }
+
+          # Hard-coded on purpose: a repository variable must not be able to weaken this list.
+          # Case-insensitive: macOS checks files out case-insensitively, so package.swift is Package.swift there.
+          # Package@swift-6.0.swift is SwiftPM's versioned manifest and wins over Package.swift on a matching toolchain.
+          shopt -s nocasematch
+          is_protected() {
+            case "$1" in
+              .github/*|*/.github/*|*.yml|*.yaml|entitlements.plist|version.txt) return 0 ;;
+              Package.swift|Package@*.swift|Package.resolved|*/Package.swift|*/Package@*.swift|*/Package.resolved) return 0 ;;
+              build_*.sh|*/build_*.sh|create_app_bundle.sh|*/create_app_bundle.sh) return 0 ;;
+              .gitattributes|.gitmodules|.githooks/*|/*|..|*/..|../*|*/../*) return 0 ;;
+            esac
+            return 1
+          }
+
+          bad=0
+          # Git quotes names with non-ASCII or special characters, which the path extraction below cannot read. Refuse
+          # them rather than let a protected file through unparsed.
+          if grep -qE '^(diff --git .*"|--- "a/|\+\+\+ "b/)' "$patch"; then
+            echo "::error::The patch names a file whose path needs quoting (non-ASCII or special characters)"
+            bad=1
+          fi
+          if grep -qE '^(GIT binary patch|Binary files |new file mode (120000|100755)|deleted file mode 120000|old mode |new mode )' "$patch"; then
+            echo "::error::The patch adds a binary, a symlink, an executable, or changes a file mode"
+            bad=1
+          fi
+
+          # Every path the patch names: "diff --git a/X b/Y" headers, ---/+++ lines, and rename/copy lines.
+          while IFS= read -r p; do
+            p=${p%$'\t'*}  # git appends a tab to names that contain spaces
+            [ -n "$p" ] || continue
+            if is_protected "$p"; then
+              echo "::error::The patch touches a protected path"
+              bad=1
+            fi
+          done < <(
+            {
+              grep -E '^diff --git ' "$patch" | while IFS= read -r line; do
+                rest=${line#diff --git a/}
+                printf '%s\n' "${rest% b/*}" "${line##* b/}"
+              done
+              grep -E '^(--- a/|\+\+\+ b/)' "$patch" | sed -E 's/^(---|\+\+\+) [ab]\///'
+              grep -E '^(rename|copy) (from|to) ' "$patch" | sed -E 's/^(rename|copy) (from|to) //'
+            } | sort -u
+          )
+
+          if [ "$bad" -ne 0 ]; then
+            echo "::error::Nothing was applied. A maintainer needs to make this change by hand."
+            exit 1
+          fi
+          echo "Patch passed the protected-path check."
+
+      - name: Say why nothing was published
+        if: failure() && steps.guard.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ secrets.AGENT_PR_TOKEN || github.token }}
+          COMMENT_ID: ${{ needs.announce.outputs.comment_id }}
+        run: |
+          gh api --method POST "repos/$ISSUE_REPO/issues/$ISSUE_NUMBER/labels" -f 'labels[]=agent:needs-attention' > /dev/null || true
+          gh api --method DELETE "repos/$ISSUE_REPO/issues/$ISSUE_NUMBER/labels/agent%3Aworking" > /dev/null 2>&1 || true
+          [ -n "$COMMENT_ID" ] || exit 0
+          body=$(printf '%s\n## 🤖 Agent did not open a PR\n\nThe proposed change touches protected files, adds links, binaries or mode changes, or uses unusual file names, so nothing was applied. A maintainer needs to make it by hand. ([workflow run](%s))' '<!-- coding-agent:run -->' "$RUN_URL")
+          jq -n --arg body "$body" '{body: $body}' | gh api --method PATCH "repos/$ISSUE_REPO/issues/comments/$COMMENT_ID" --input - > /dev/null || true
+
+      - name: Publish (apply patch, open PR, update the issue)
+        env:
+          GH_TOKEN: ${{ secrets.AGENT_PR_TOKEN || github.token }}
+          COMMENT_ID: ${{ needs.announce.outputs.comment_id }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # Runs from the freshly checked-out agent/ (trusted code), never from anything the agent job produced.
+          PYTHONPATH=agent python -m framework.publish --repo-dir . --issue-repo "$ISSUE_REPO" --issue "$ISSUE_NUMBER" \
+            --report out/report.json --apply-patch out/patch.diff --run-url "$RUN_URL" \
+            ${DEFAULT_BRANCH:+--base "$DEFAULT_BRANCH"} ${COMMENT_ID:+--comment-id "$COMMENT_ID"}

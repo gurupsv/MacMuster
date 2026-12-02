@@ -14,8 +14,44 @@ Bump `version.txt`, push tag `X.Y.Z` matching it; `release.yml` builds and publi
 
 ## Secrets
 
-Release signing uses GitHub secrets (`P12_BASE64`, `P12_PASSWORD`, `INSTALLER_P12_BASE64`, `INSTALLER_P12_PASSWORD`, `APPLE_ID`, `APPLE_TEAM_ID`, `APP_SPECIFIC_PASSWORD`) and local env vars (`DEVELOPER_ID`, `NOTARY_PROFILE`). Never print, log, commit, or pass them to other tools. `*.p12`, `*.cer`, `*.key`, and `.env*` files are git-ignored — keep it that way.
+Release signing uses GitHub secrets (`P12_BASE64`, `P12_PASSWORD`, `INSTALLER_P12_BASE64`, `INSTALLER_P12_PASSWORD`, `APPLE_ID`, `APPLE_TEAM_ID`, `APP_SPECIFIC_PASSWORD`) and local env vars (`DEVELOPER_ID`, `NOTARY_PROFILE`). Never print, log, commit, or pass them to other tools. `*.p12`, `*.cer`, `*.key`, and `.env*` files are git-ignored — keep it that way. The issue-fix agent workflow has its own secrets and variables, listed under *Issue-fix agent workflow* below.
 
 ## Supply chain
 
-No dependencies (ask first). GitHub Actions are **pinned to full commit SHAs** with the version in a trailing comment; keep them pinned when updating.
+No dependencies (ask first). GitHub Actions are **pinned to full commit SHAs** with the version in a trailing comment; keep them pinned when updating. The agent code the issue-fix workflow runs is not pinned: see below.
+
+## Issue-fix agent workflow
+
+[`.github/workflows/agent-fix-issue.yml`](../.github/workflows/agent-fix-issue.yml) lets an LLM agent propose a fix for an approved issue and open a pull request. It is automation for maintainers, not a way around the *Ask first* and *Never* lists in `AGENTS.md`: its pull requests are reviewed and merged like any other, and the checks that need a human (UI, dark/light, Liquid Glass, Reduce Motion, VoiceOver) still apply.
+
+**Start it.** A maintainer applies the label `agent:fix` to an open issue (needs triage access), or runs *Actions → Agent - fix issue → Run workflow* with an issue number. Read the issue before labelling it: issue text is written by strangers and is the agent's input.
+
+**Jobs.**
+- `announce` (ubuntu) validates the configuration, comments on the issue and sets `agent:working`.
+- `run-agent` (`AGENT_RUNNER`, default `macos-latest`, 75 minute limit) has read-only permissions and no persisted git credentials. It fetches the issue, pre-builds with `swift build --build-tests`, runs the agent, and uploads the patch and report as the `agent-out` artifact (7 days). The agent code comes from the private repository named by the `AGENT_REPO` variable, checked out at its default branch.
+- `publish` (ubuntu) never runs anything the agent produced. A guard step checks the patch first. If it passes, publish applies it on a fresh `fix/…` branch, opens the PR and updates the issue comment. It never pushes to the default branch.
+
+**The guard** is bash in the workflow, tested by `tests/test_workflow_guard.py` in the agent repo. Its list is hard-coded; do not move it into a repository variable. It refuses the whole patch (no push, no PR, label `agent:needs-attention`) if the patch touches:
+- `.github/**`, any `*.yml` or `*.yaml`, `Package.swift`, `Package@*.swift`, `Package.resolved` (matched case-insensitively and at any depth), `entitlements.plist`, `version.txt`, `build_*.sh`, `create_app_bundle.sh`, `.gitattributes`, `.gitmodules`, `.githooks/**`, or a path with `..` or a leading `/`;
+- a symlink, a binary, a new executable file or a mode change;
+- a file name git has to quote (non-ASCII or special characters).
+
+It does not detect deleted or skipped tests, so a maintainer must still read the diff for those (*Never* list in `AGENTS.md`).
+
+**Configuration.**
+
+| Kind | Name | Notes |
+|------|------|-------|
+| Variables (required) | `AGENT_REPO`, `AGENT_MODEL` | Agent repository (`owner/name`) and model (for example `openai:gpt-4.1`) |
+| Variables (optional) | `AGENT_RUNNER`, `AGENT_MAX_TOKENS`, `AGENT_MAX_MINUTES`, `AGENT_MAX_TOOL_CALLS`, `AGENT_LLM_RETRIES`, `OPENAI_BASE_URL`, `LANGFUSE_BASE_URL` | Defaults are in the workflow |
+| Secrets (required) | `AGENT_REPO_TOKEN`, `OPENAI_API_KEY` and/or `ANTHROPIC_API_KEY` | `AGENT_REPO_TOKEN` is a fine-grained, read-only "Contents" token on `AGENT_REPO` |
+| Secrets (optional) | `AGENT_PR_TOKEN`, `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY` | PRs opened with `AGENT_PR_TOKEN` trigger the normal CI; PRs opened with the default `GITHUB_TOKEN` do not |
+
+**Keys and the agent's shell.** The LLM and Langfuse keys are in the environment of the Python process that runs the agent. The agent's shell commands and its git calls run with an allowlisted environment (toolchain variables only; `AGENT_KEEP_ENV=NAME1,NAME2` adds names). That is a leak barrier, not a sandbox. Use dedicated keys with a spend cap, and never print or log them. The allowlist lives in the agent repository, not here, and only takes effect once it is on `AGENT_REPO`'s default branch.
+
+**Rules for changing it.**
+- Editing the workflow is *Ask first* (it is under `.github/workflows/`). Keep every action pinned to a full commit SHA.
+- The canonical template, with its setup guide (`SETUP.md`), lives in the agent repository under `integrations/github-issues/`. This file is byte-identical to it: change the canonical file, copy it over this one, and `diff` the two.
+- Because the agent code is fetched from `AGENT_REPO`'s default branch without a pin, a push to that repository changes what this workflow runs. Protect it like this one.
+- Do not point `AGENT_RUNNER` at a personal Mac. `swift test` resets `UserDefaults` keys and wipes the icon cache (see *Testing* in `AGENTS.md`), and agent-run commands would run there as you.
+- Report a suspected vulnerability privately, not in an issue or PR (see *Security & privacy contract* in `AGENTS.md`).
