@@ -10,7 +10,7 @@ name: Agent - fix issue
 #                                 AGENT_MODEL (e.g. openai:gpt-4.1)
 # Required repository SECRETS   : AGENT_REPO_TOKEN (fine-grained PAT, read-only "Contents" on AGENT_REPO),
 #                                 OPENAI_API_KEY and/or ANTHROPIC_API_KEY
-# Optional variables            : OPENAI_BASE_URL, AGENT_RUNNER (default macos-latest), AGENT_MAX_TOKENS,
+# Optional variables            : AGENT_DIR (agent folder inside AGENT_REPO, default the root), OPENAI_BASE_URL, AGENT_RUNNER (default macos-latest), AGENT_MAX_TOKENS,
 #                                 AGENT_MAX_MINUTES, AGENT_MAX_TOOL_CALLS, AGENT_LLM_RETRIES,
 #                                 LANGFUSE_BASE_URL (+ secrets LANGFUSE_PUBLIC_KEY / LANGFUSE_SECRET_KEY)
 # Optional secret               : AGENT_PR_TOKEN (PAT or app token; PRs opened with it trigger your normal CI -
@@ -47,6 +47,9 @@ env:
   ISSUE_NUMBER: ${{ github.event.issue.number || inputs.issue_number }}
   ISSUE_REPO: ${{ github.repository }}
   RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+  # Where the agent code is inside the AGENT_REPO checkout. Set the optional variable AGENT_DIR (e.g. coding_agent1) when
+  # the agent is in a subfolder of that repository; empty means the repository root.
+  AGENT_HOME: ${{ format('agent/{0}', vars.AGENT_DIR) }}
 
 jobs:
   announce:
@@ -114,12 +117,12 @@ jobs:
           python-version: "3.12"
 
       - name: Install the agent
-        run: pip install -r agent/requirements.txt
+        run: pip install -r "$AGENT_HOME/requirements.txt"
 
       - name: Fetch the issue (the only step that receives a GitHub token)
         env:
           GH_TOKEN: ${{ github.token }}
-        run: PYTHONPATH=agent python -m framework.github_issues fetch --repo "$ISSUE_REPO" --issue "$ISSUE_NUMBER" --out issue.json
+        run: PYTHONPATH="$AGENT_HOME" python -m framework.github_issues fetch --repo "$ISSUE_REPO" --issue "$ISSUE_NUMBER" --out issue.json
 
       - name: Pre-build so the agent's builds are incremental
         continue-on-error: true
@@ -149,7 +152,7 @@ jobs:
           # dedicated, spend-capped key: the allowlist is not a sandbox (a process of the same user can read the parent's environment).
           # An unset secret/variable arrives as an empty string; the SDKs treat "" as a real value, so unset it.
           for v in OPENAI_API_KEY ANTHROPIC_API_KEY OPENAI_BASE_URL LANGFUSE_PUBLIC_KEY LANGFUSE_SECRET_KEY LANGFUSE_BASE_URL; do [ -n "${!v}" ] || unset "$v"; done
-          python agent/main.py --repo repo --issue-file issue.json --out-dir out \
+          python "$AGENT_HOME/main.py" --repo repo --issue-file issue.json --out-dir out \
             --model "$AGENT_MODEL" \
             --max-tokens "${AGENT_MAX_TOKENS:-4000000}" \
             --max-minutes "${AGENT_MAX_MINUTES:-50}" \
@@ -274,6 +277,6 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           # Runs from the freshly checked-out agent/ (trusted code), never from anything the agent job produced.
-          PYTHONPATH=agent python -m framework.publish --repo-dir . --issue-repo "$ISSUE_REPO" --issue "$ISSUE_NUMBER" \
+          PYTHONPATH="$AGENT_HOME" python -m framework.publish --repo-dir . --issue-repo "$ISSUE_REPO" --issue "$ISSUE_NUMBER" \
             --report out/report.json --apply-patch out/patch.diff --run-url "$RUN_URL" \
             ${DEFAULT_BRANCH:+--base "$DEFAULT_BRANCH"} ${COMMENT_ID:+--comment-id "$COMMENT_ID"}

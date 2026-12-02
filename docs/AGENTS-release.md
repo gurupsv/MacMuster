@@ -43,7 +43,7 @@ It does not detect deleted or skipped tests, so a maintainer must still read the
 | Kind | Name | Notes |
 |------|------|-------|
 | Variables (required) | `AGENT_REPO`, `AGENT_MODEL` | Agent repository (`owner/name`) and model (for example `openai:gpt-4.1`) |
-| Variables (optional) | `AGENT_RUNNER`, `AGENT_MAX_TOKENS`, `AGENT_MAX_MINUTES`, `AGENT_MAX_TOOL_CALLS`, `AGENT_LLM_RETRIES`, `OPENAI_BASE_URL`, `LANGFUSE_BASE_URL` | Defaults are in the workflow |
+| Variables (optional) | `AGENT_RUNNER`, `AGENT_MAX_TOKENS`, `AGENT_MAX_MINUTES`, `AGENT_MAX_TOOL_CALLS`, `AGENT_LLM_RETRIES`, `AGENT_DIR`, `OPENAI_BASE_URL`, `LANGFUSE_BASE_URL` | Defaults are in the workflow. `AGENT_DIR` is the folder inside `AGENT_REPO` that holds `main.py` and `framework/` (empty = repo root) |
 | Secrets (required) | `AGENT_REPO_TOKEN`, `OPENAI_API_KEY` and/or `ANTHROPIC_API_KEY` | `AGENT_REPO_TOKEN` is a fine-grained, read-only "Contents" token on `AGENT_REPO` |
 | Secrets (optional) | `AGENT_PR_TOKEN`, `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY` | PRs opened with `AGENT_PR_TOKEN` trigger the normal CI; PRs opened with the default `GITHUB_TOKEN` do not |
 
