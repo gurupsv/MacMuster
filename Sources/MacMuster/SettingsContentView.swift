@@ -255,12 +255,59 @@ struct GeneralSettingsPanel: View {
                 Button("View Release") { checker.openReleasePage() }
             } else {
                 Image(systemName: "checkmark.circle").foregroundStyle(.secondary)
-                Text(PreferencesStore.shared.loadLastUpdateCheck() == nil
+                Text(checker.lastCheckDate == nil
                      ? String(localized: "Not checked yet")
                      : String(localized: "You're up to date"))
                     .font(.system(size: 13))
                     .foregroundStyle(.secondary)
                 Spacer()
+            }
+        }
+        .padding(SettingsLayoutMetrics.sectionContentPadding)
+        .background(Color(nsColor: .textBackgroundColor))
+        .cornerRadius(SettingsLayoutMetrics.sectionContentCornerRadius)
+    }
+
+    /// When the last automatic check ran and when the next one is due, so the refresh timeline is
+    /// visible without waiting for the banner. A run already due (`UpdateChecker.scheduledCheckDate`
+    /// == nil) or no run yet shows "On Next Launch", because checks only happen at launch or when the
+    /// opt-in is switched on — never a past timestamp. The minute-granular `TimelineView` re-evaluates
+    /// the row while Settings stays open, so a window left open past the interval flips to "On Next
+    /// Launch" instead of keeping a time that has already passed.
+    @ViewBuilder
+    private func updateScheduleRow() -> some View {
+        let checker = UpdateChecker.shared
+        TimelineView(.periodic(from: .now, by: 60)) { timeline in
+            VStack(alignment: .leading, spacing: SettingsLayoutMetrics.labelSpacingVertical) {
+                HStack(spacing: 8) {
+                    Text("Last Update Check")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if let lastCheck = checker.lastCheckDate {
+                        Text(lastCheck, format: .dateTime.year().month(.abbreviated).day().hour().minute())
+                            .font(.system(size: 12))
+                    } else {
+                        Text("Never")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                HStack(spacing: 8) {
+                    Text("Next Update Check")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if let nextCheck = UpdateChecker.scheduledCheckDate(lastCheck: checker.lastCheckDate,
+                                                                       now: timeline.date) {
+                        Text(nextCheck, format: .dateTime.year().month(.abbreviated).day().hour().minute())
+                            .font(.system(size: 12))
+                    } else {
+                        Text("On Next Launch")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    }
+                }
             }
         }
         .padding(SettingsLayoutMetrics.sectionContentPadding)
@@ -327,6 +374,7 @@ struct GeneralSettingsPanel: View {
 
                 if settings.updateCheckEnabled {
                     updateStatusRow()
+                    updateScheduleRow()
                 }
             }
 
