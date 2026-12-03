@@ -86,7 +86,7 @@ jobs:
   run-agent:
     needs: announce
     runs-on: ${{ vars.AGENT_RUNNER || 'macos-latest' }}
-    timeout-minutes: 75
+    timeout-minutes: 150
     permissions:
       contents: read
       issues: read
