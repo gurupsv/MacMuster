@@ -93,6 +93,11 @@ jobs:
     outputs:
       base_sha: ${{ steps.base.outputs.sha }}
     steps:
+      # A self-hosted runner reuses its workspace, so leftovers from an earlier run (the agent appends to out/events.jsonl)
+      # must not leak into this one.
+      - name: Start from an empty output directory
+        run: rm -rf out issue.json
+
       - name: Check out the repository
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
@@ -178,6 +183,11 @@ jobs:
           retention-days: 7
           if-no-files-found: warn
 
+      # The artifact above is the preserved copy; remove the working copy so the next run starts empty.
+      - name: Clean up the output directory
+        if: always()
+        run: rm -rf out issue.json
+
   publish:
     needs: [announce, run-agent]
     if: ${{ always() && needs.announce.result == 'success' }}
@@ -201,6 +211,9 @@ jobs:
           token: ${{ secrets.AGENT_REPO_TOKEN }}
           path: agent
           persist-credentials: false
+
+      - name: Start from an empty output directory
+        run: rm -rf out
 
       - name: Download the agent's result
         continue-on-error: true
@@ -290,3 +303,7 @@ jobs:
           PYTHONPATH="$AGENT_HOME" python -m framework.publish --repo-dir . --issue-repo "$ISSUE_REPO" --issue "$ISSUE_NUMBER" \
             --report out/report.json --apply-patch out/patch.diff --run-url "$RUN_URL" \
             ${DEFAULT_BRANCH:+--base "$DEFAULT_BRANCH"} ${COMMENT_ID:+--comment-id "$COMMENT_ID"}
+
+      - name: Clean up the output directory
+        if: always()
+        run: rm -rf out

@@ -215,3 +215,7 @@ testbinary
 
 # Swift Package Manager resolved file (optional - uncomment if you don't want to track)
 # Package.resolved
+
+# Agent workflow scratch (issue-fix agent output and its checkout)
+/out/
+/agent/
