@@ -1,6 +1,7 @@
 import Foundation
 
-/// Watches directory trees and reports changes that look like an app being installed or removed.
+/// Watches directory trees and reports changes that look like an app being installed or removed,
+/// plus which existing bundles were rewritten in place (an updated app).
 ///
 /// Uses FSEvents rather than a `DispatchSource` per directory: one kernel subscription covers a
 /// whole tree, it survives the watched directory being replaced, and it coalesces bursts — an
@@ -18,9 +19,13 @@ final class DirectoryWatcher {
 
     private var stream: FSEventStreamRef?
     private let queue = DispatchQueue(label: "com.macmuster.directory-watcher", qos: .utility)
-    private let onChange: () -> Void
+    /// Reports which existing `.app` bundles were rewritten in place, and whether anything else in
+    /// the watched tree changed (an install, a removal). In-bundle changes are ordinary app usage —
+    /// rescanning on them would mean a rescan every time any installed app touches itself — but an
+    /// updater rewriting an icon is exactly that case, so callers get the bundle paths to act on.
+    let onChange: (_ changedAppPaths: Set<String>, _ directoryChanged: Bool) -> Void
 
-    init(onChange: @escaping () -> Void) {
+    init(onChange: @escaping (_ changedAppPaths: Set<String>, _ directoryChanged: Bool) -> Void) {
         self.onChange = onChange
     }
 
@@ -95,8 +100,18 @@ final class DirectoryWatcher {
     }
 
     private func handleEvents(_ paths: [String]) {
-        guard paths.contains(where: { !Self.isInsideAppBundle($0) && !Self.isDotfileChurn($0) }) else { return }
-        onChange()
+        var changedAppPaths: Set<String> = []
+        var directoryChanged = false
+        for path in paths where !Self.isDotfileChurn(path) {
+            if let appPath = Self.containingAppBundle(path) {
+                // A change *within* an existing bundle — worth reporting, not worth a rescan.
+                changedAppPaths.insert(appPath)
+            } else {
+                directoryChanged = true
+            }
+        }
+        guard !changedAppPaths.isEmpty || directoryChanged else { return }
+        onChange(changedAppPaths, directoryChanged)
     }
 
     /// Fully resolves a path, following symlinks in every component.
@@ -128,6 +143,31 @@ final class DirectoryWatcher {
         // install this watcher exists to catch.
         let components = (path as NSString).pathComponents.filter { $0 != "/" }
         return components.dropLast().contains { $0.hasSuffix(".app") }
+    }
+
+    /// The `.app` bundle `path` refers to, or nil when the change happened alongside bundles.
+    ///
+    /// A path strictly *inside* a bundle (`.../Foo.app/Contents/Resources`) maps to that bundle:
+    /// an updater rewriting files in place. A path that *is* a bundle directory with nothing after
+    /// it (`.../NewApp.app/`, the trailing slash FSEvents adds) also maps to itself — that shape is
+    /// how FSEvents reports a whole-bundle replacement (the common updater pattern: move Foo.app
+    /// aside, copy the new one in), and the bundle deserves its fast icon refresh either way. If it
+    /// was instead a fresh install or removal, the parent directory's own event arrives alongside
+    /// it and still routes to `directoryChanged` → full rescan; mapping this path to the bundle
+    /// costs only an extra staleness check on a path the catalog may not know (a no-op). Note that
+    /// for a change inside a *nested* helper bundle (`Xcode.app/Contents/Applications/Simulator.app`)
+    /// innermost-wins attributes it to the helper, which is typically not in the catalog — also a
+    /// harmless no-op; do not "fix" this towards the outer bundle. `testContainingAppBundlePrefersInnermostBundle` pins it.
+    /// Anything else — a plain directory change with no `.app` component — returns nil.
+    static func containingAppBundle(_ path: String) -> String? {
+        // Same trailing-slash normalization as `isInsideAppBundle`: FSEvents reports directories
+        // with a trailing slash, which would otherwise shift every component by one.
+        let components = (path as NSString).pathComponents.filter { $0 != "/" && !$0.isEmpty }
+        for index in stride(from: components.count - 1, through: 0, by: -1)
+        where components[index].hasSuffix(".app") {
+            return "/" + components[0...index].joined(separator: "/")
+        }
+        return nil
     }
 
     /// True when the changed item itself is a dotfile — `.DS_Store`, `.Spotlight-V100`,

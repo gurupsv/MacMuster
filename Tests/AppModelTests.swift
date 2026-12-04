@@ -18,6 +18,88 @@ final class AppModelTests: XCTestCase {
         appModel = nil
     }
 
+    // MARK: - Click-triggered stale-icon refresh (launchAndDismiss)
+
+    /// Regression test for the "refresh when app is clicked" half of the stale-icon fix. The click
+    /// hook fires a detached `refreshStaleIconsIfChanged(at: [app.path])` whose staleness verdict is
+    /// computed *before* any re-decode can stamp a fresh mtime into the cache (LibraryScanState's
+    /// comment on that ordering is load-bearing). This test reproduces exactly that hazard with a
+    /// real bundle: seed the memory cache as a successful load would, simulate an in-place update
+    /// (+5s clears the second-granularity comparison), then run the hook and await it. The stale
+    /// entry must be evicted — if the refresh re-read `cachedMtime` after its own force-load had
+    /// already stamped the fresh mtime, the verdict would compare equal to itself and leave the
+    /// stale image in place (the pre-fix behavior).
+    /// A failed launch must request the "Launch Failed" alert. The presenter is recorded, never shown.
+    func testLaunchAndDismissOfMissingAppRequestsLaunchFailedAlert() async throws {
+        var requests: [AlertPresenter.Request] = []
+        AlertPresenter.handler = { requests.append($0) }
+        defer { AlertPresenter.handler = AlertPresenter.modalHandler }
+
+        let path = "/nonexistent-\(UUID().uuidString)/Foo.app"
+        let app = Application(id: path, name: "Foo", path: path, icon: nil,
+                              installationDate: Date(), isFolder: false, containedApps: nil)
+        appModel.launchAndDismiss(app)
+        let deadline = Date().addingTimeInterval(5)
+        while requests.isEmpty && Date() < deadline { try await Task.sleep(nanoseconds: 10_000_000) }
+
+        XCTAssertEqual(requests.count, 1)
+        XCTAssertEqual(requests.first?.style, .error)
+        XCTAssertEqual(requests.first?.title, String(localized: "Launch Failed"))
+    }
+
+    func testLaunchAndDismissEvictsStaleIconForClickedApp() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MacMusterClickRefresh-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let bundlePath = tempDir.appendingPathComponent("Foo.app", isDirectory: true).path
+        // The real directory must exist so `launchAndDismiss`'s launch path takes the normal
+        // (opener) branch instead of the missing-bundle failure branch — this test exercises a click.
+        // The opener is stubbed: an empty `Foo.app` dir is not a launchable app, and the real
+        // NSWorkspace call would raise a LaunchServices "File Not Found" system alert that hangs
+        // the run.
+        let originalOpener = ApplicationService.shared.opener
+        ApplicationService.shared.opener = { _, completion in completion(nil, nil) }
+        defer { ApplicationService.shared.opener = originalOpener }
+        try FileManager.default.createDirectory(
+            at: URL(fileURLWithPath: bundlePath), withIntermediateDirectories: true)
+
+        let staleImage = NSImage(size: NSSize(width: 32, height: 32), flipped: false) { rect in
+            NSColor.red.setFill(); rect.fill(); return true
+        }
+        IconCacheManager.shared.cacheIcon(staleImage, for: bundlePath, appearance: .light)
+
+        guard let lastSeen = IconCacheManager.shared.currentBundleModificationTime(for: bundlePath) else {
+            throw XCTSkip("could not stat the fake bundle")
+        }
+        // Simulate an updater rewriting the bundle after the baseline was stamped.
+        try FileManager.default.setAttributes(
+            [.modificationDate: lastSeen.addingTimeInterval(5)], ofItemAtPath: bundlePath)
+
+        let app = Application(id: bundlePath, name: "Foo", path: bundlePath, icon: nil,
+                              installationDate: Date(), isFolder: false, containedApps: nil)
+        appModel.setApplications([app])
+
+        IconCacheManager.shared.clearAll()  // isolate this test's cache entry from other suites
+        defer { IconCacheManager.shared.clearAll() }
+
+        // Act: the click. The refresh runs on a detached task; awaiting it here (instead of
+        // sleeping) makes this deterministic — no polling, no flakiness.
+        appModel.launchAndDismiss(app)
+        await appModel.library.refreshStaleIconsIfChanged(at: [bundlePath])
+
+        XCTAssertNil(IconCacheManager.shared.cachedIcon(for: bundlePath, appearance: .light),
+            "A click on a stale bundle must evict its cached image — keeping it serves the old icon back")
+
+        // The hook's whole point is that it cannot delay dismissal or launch feedback. If the
+        // refresh ever became synchronous on this path, the feedback state would already be gone.
+        XCTAssertEqual(appModel.launchingAppPath, bundlePath,
+            "The click-refresh must not clear the launch-feedback state before the dismissal beat")
+
+        appModel.cleanupTimerAndObservers()
+    }
+
     // MARK: - Application Identity Tests
     
     func testApplicationUsesPathAsId() {

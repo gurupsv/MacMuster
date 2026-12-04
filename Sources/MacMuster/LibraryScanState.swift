@@ -149,6 +149,11 @@ class LibraryScanState {
     private var cacheRefreshTimer: Timer?
     private var directoryWatcher: DirectoryWatcher?
     private var pendingRescanTask: Task<Void, Never>?
+    /// Bundle-directory signals FSEvents reported but the surviving rescan task has not consumed.
+    /// A stored property (not a closure capture) because each new burst cancels and replaces the
+    /// previous task — without this, paths from coalesced bursts would be dropped. Drained by the
+    /// one task that survives cancellation; an overwritten closure never runs.
+    @ObservationIgnored private var pendingWatcherReportedApps: Set<String> = []
     weak var settings: SettingsAppearance?
     weak var navigation: NavigationSelection?
 
@@ -313,8 +318,22 @@ class LibraryScanState {
     /// backstop for anything the watcher misses (a stream dropped across sleep, a directory that
     /// did not exist when the watcher started).
     private func startWatchingScanDirectories() {
-        let watcher = directoryWatcher ?? DirectoryWatcher { [weak self] in
-            Task { @MainActor in self?.scheduleFileSystemRescan() }
+        let watcher = directoryWatcher ?? DirectoryWatcher { [weak self] changedAppPaths, directoryChanged in
+            Task { @MainActor in
+                guard let self else { return }
+                // A change alongside bundles (an install/removal) means the catalog itself moved.
+                if directoryChanged {
+                    self.scheduleFileSystemRescan(changedAppPaths: changedAppPaths)
+                }
+                // In-bundle changes never reach the rescan above — an updated app keeps its spot,
+                // name and folder — but they can rewrite its icon. Refresh those apps immediately
+                // instead of waiting for the six-hourly sweep or the next click on them. A Set is a
+                // value type, so capturing it in the detached task cannot race with later events;
+                // `refreshStaleIconsIfChanged` no-ops for paths the catalog does not know (a fresh
+                // install's bundle directory can arrive here before the rescan adds the app).
+                guard !changedAppPaths.isEmpty else { return }
+                Task.detached(priority: .utility) { await self.refreshStaleIconsIfChanged(at: Array(changedAppPaths)) }
+            }
         }
         directoryWatcher = watcher
         watcher.start(paths: allScanDirectories)
@@ -329,8 +348,21 @@ class LibraryScanState {
     /// than filesystem churn, so it passes `delay: 0` to skip that settle — but still goes
     /// through here rather than calling `refreshDisplayOrder` directly, so a scan already in
     /// flight gets queued behind instead of silently dropped.
-    private func scheduleFileSystemRescan(delay: UInt64 = ScanMetrics.installSettleNanoseconds) {
+    ///
+    /// `changedAppPaths` carries the bundles whose *own directory* FSEvents reported (a whole-bundle
+    /// replacement — the common updater pattern — reports exactly that). It rides along because the
+    /// rescan alone cannot catch every such update: a same-second replace keeps the bundle's mtime,
+    /// so neither `catalogsMatch` nor the mtime comparison in `refreshDisplayOrder` sees a change.
+    private func scheduleFileSystemRescan(
+        delay: UInt64 = ScanMetrics.installSettleNanoseconds,
+        changedAppPaths: Set<String> = []
+    ) {
         pendingRescanTask?.cancel()
+        // Merged across coalesced bursts: one event batch's paths must not be dropped because a
+        // later burst cancelled this task. The stored set accumulates them; the merged set is
+        // handed to `refreshDisplayOrder` exactly once, by the task that survives cancellation —
+        // an overwritten closure never runs and never drains what it did not accumulate.
+        pendingWatcherReportedApps.formUnion(changedAppPaths)
         pendingRescanTask = Task { @MainActor [weak self] in
             if delay > 0 {
                 try? await Task.sleep(nanoseconds: delay)
@@ -345,7 +377,9 @@ class LibraryScanState {
                 try? await Task.sleep(nanoseconds: ScanMetrics.scanCompletionPollNanoseconds)
                 if Task.isCancelled { return }
             }
-            await refreshDisplayOrder(reason: .fileSystemEvent)
+            let reportedPaths = pendingWatcherReportedApps
+            pendingWatcherReportedApps = []
+            await refreshDisplayOrder(reason: .fileSystemEvent, watcherReportedChangedApps: reportedPaths)
         }
     }
 
@@ -356,6 +390,7 @@ class LibraryScanState {
         cacheRefreshTimer = nil
         pendingRescanTask?.cancel()
         pendingRescanTask = nil
+        pendingWatcherReportedApps = []
         directoryWatcher?.stop()
         directoryWatcher = nil
         // Flush any pending badge state so a quit right after a detected update doesn't lose it.
@@ -569,6 +604,44 @@ class LibraryScanState {
         if !refreshedIcons.isEmpty { applyLoadedIcons(refreshedIcons) }
     }
 
+    /// Re-decodes the icons of apps whose bundle is newer than the last time we loaded it, so an
+    /// updated app does not keep drawing a stale image until the six-hourly sweep or "Refresh Now".
+    /// The staleness check compares `cachedMtime` — written through by every successful load — with
+    /// one fresh `stat`, all off main. It must run *before* (or independently of) any rescan: after
+    /// a scan, the in-memory record carries that same fresh mtime and would compare equal to itself.
+    func refreshStaleIconsIfChanged(at paths: [String]) async {
+        guard !paths.isEmpty else { return }
+        let appearance = IconAppearance.current // resolved on main; the detached task must not read NSApp
+
+        // One detached pass for every path: one stat per bundle, and the staleness verdicts are
+        // computed before any re-decode can stamp a fresh mtime into the cache.
+        let stalePaths: Set<String> = await Task.detached(priority: .utility, operation: { () -> Set<String> in
+            let cacheManager = IconCacheManager.shared
+            var stale: Set<String> = []
+            for path in paths {
+                guard let currentMtime = cacheManager.currentBundleModificationTime(for: path),
+                      let lastSeen = cacheManager.cachedMtime(for: path) else { continue }
+                // Second granularity matches how .meta's `bundleMtime` is compared in `refreshCachedIcons`.
+                if Int(currentMtime.timeIntervalSince1970) != Int(lastSeen.timeIntervalSince1970) { stale.insert(path) }
+            }
+            return stale
+        }).value
+
+        // Only apps the catalog actually shows can be refreshed; a vanished bundle is left to pruning.
+        let staleApps = paths.compactMap { path -> Application? in
+            guard stalePaths.contains(path), let app = self.appPathIndex[path], !app.isFolder else { return nil }
+            return app
+        }
+        guard !staleApps.isEmpty else { return }
+
+        // Drop the memory images so `loadOrDecodeIcon` cannot be handed back a stale one; the on-disk
+        // entries are re-validated by their own mtime check inside that call. Same force-load path as
+        // `refreshCachedIcons`, applied to these apps in one pass, then landed through the shared applier.
+        IconCacheManager.shared.evictMemoryVariants(for: Array(stalePaths), appearance: appearance)
+        let refreshed = await IconService.shared.loadMissingIcons(for: staleApps, force: true)
+        if !refreshed.isEmpty { applyLoadedIcons(refreshed) }
+    }
+
     private func rebuildAppPathIndex() {
         var index: [String: Application] = [:]
         index.reserveCapacity(displayOrder.count)
@@ -628,7 +701,10 @@ class LibraryScanState {
         var rebuildsIcons: Bool { self == .userRequested }
     }
 
-    func refreshDisplayOrder(reason: RefreshReason = .scheduled) async {
+    func refreshDisplayOrder(
+        reason: RefreshReason = .scheduled,
+        watcherReportedChangedApps reportedAppPaths: Set<String> = []
+    ) async {
         guard !isScanning else { return }
         isScanning = true
         defer { isScanning = false }
@@ -646,6 +722,21 @@ class LibraryScanState {
         }.value
         scanCache = ScanCache(dirMtimes: currentMtimes, timestamp: Date())
 
+        // Captured *before* the catalog below is replaced (a forced icon reload would stamp this app's fresh mtime into
+        // its cache entry and hide it from a later staleness check): an updated bundle must be re-decoded on the event.
+        var changedAppPaths: Set<String> = []
+        if reason == .fileSystemEvent {
+            // `uniquingKeysWith` rather than a plain init: one path can be reachable through two scanned directories, and trapping on that is not an option. The newer mtime keeps the comparison honest for both entries.
+            let previousMtimes = Dictionary(displayOrder.map { ($0.path, $0.installationDate) }, uniquingKeysWith: max)
+            for app in result.apps where !app.isFolder {
+                guard let old = previousMtimes[app.path], Int(old.timeIntervalSince1970) != Int(app.installationDate.timeIntervalSince1970) else { continue }
+                changedAppPaths.insert(app.path)
+            }
+            // The watcher's bundle-directory signals join the mtime-detected set: a whole-bundle
+            // replacement within the same second keeps its directory mtime, so neither the scan nor
+            // `catalogsMatch` would see any change — only this signal knows to re-decode its icon.
+            changedAppPaths.formUnion(reportedAppPaths)
+        }
         // A rescan that found exactly what is already shown has nothing to apply. Replacing the
         // catalog anyway rebuilt the index, bumped `dataVersion` (re-evaluating `ContentView.body`)
         // and recomputed the display for no visible change. "Refresh Now" is exempt: it exists to
@@ -654,6 +745,7 @@ class LibraryScanState {
             refreshCategoryCounts()   // still ages "Newly Installed" and friends
             await loadMissingIcons()  // still retries any icon that failed to load
             updateRecentlyUpdatedBadges()   // still ages badges; persists only on a real change
+            await refreshStaleIconsIfChanged(at: Array(changedAppPaths))  // an updated app's old icon is re-decoded even though nothing else changes; one batched staleness pass for the whole burst
             return
         }
 
@@ -677,6 +769,7 @@ class LibraryScanState {
         dataVersion += 1
         self.updateFilteredApps()
         await self.loadMissingIcons()
+        await refreshStaleIconsIfChanged(at: Array(changedAppPaths)) // an updated app's preserved icon is re-decoded here, not carried forward stale; one batched staleness pass for the whole burst
         self.updateRecentApps()
         updateRecentlyUpdatedBadges()
     }

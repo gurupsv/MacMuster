@@ -342,6 +342,13 @@ class AppModel {
             StatusBarManager.shared.showWindow()
             NSAlert.showError(String(localized: "Launch Failed"), String(localized: "Could not launch \(app.name)."))
         }
+
+        // The user just interacted with this app — the moment a stale icon is most visible. Re-check its
+        // bundle mtime against the last load (two `stat`s off main, no-op when fresh) so an updated app
+        // shows its new icon on the next open instead of waiting for the six-hourly sweep. Fire-and-forget:
+        // it must not delay dismissal or launch feedback. Detached so the icon decode cannot inherit
+        // main-actor priority from this click-driven task (no blocking work on the main actor).
+        Task.detached(priority: .utility) { await self.library.refreshStaleIconsIfChanged(at: [app.path]) }
     }
 
     static var defaultScanDirectories: [String] { LibraryScanState.defaultScanDirectories }

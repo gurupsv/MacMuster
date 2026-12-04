@@ -6,6 +6,18 @@ class ApplicationService {
 
     private init() {}
 
+    /// The call that actually asks LaunchServices to open a bundle. Replaceable in tests only:
+    /// a bundle that passes `fileExists` but is not a real app (an empty `Foo.app` directory) makes
+    /// LaunchServices show its own "File Not Found"/"can't be opened" system alert, which no test
+    /// can dismiss. Restore with `ApplicationService.shared.opener = ApplicationService.workspaceOpener`.
+    nonisolated static let workspaceOpener: @Sendable (URL, @escaping @Sendable (NSRunningApplication?, Error?) -> Void) -> Void = { url, completion in
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = true
+        NSWorkspace.shared.openApplication(at: url, configuration: configuration, completionHandler: completion)
+    }
+
+    var opener: @Sendable (URL, @escaping @Sendable (NSRunningApplication?, Error?) -> Void) -> Void = ApplicationService.workspaceOpener
+
     /// Launches an application asynchronously via NSWorkspace.openApplication.
     ///
     /// This is the non-blocking variant: the synchronous `NSWorkspace.open(_:)` blocked the
@@ -29,11 +41,7 @@ class ApplicationService {
             return
         }
 
-        let configuration = NSWorkspace.OpenConfiguration()
-        configuration.activates = true
-
-        NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: path),
-                                           configuration: configuration) { runningApp, error in
+        opener(URL(fileURLWithPath: path)) { runningApp, error in
             Task { @MainActor in
                 // Un-minimize if the app was running but hidden (see F-11)
                 if let runningApp, runningApp.isHidden {
