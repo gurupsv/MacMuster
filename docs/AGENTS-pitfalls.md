@@ -9,7 +9,7 @@ Root rules live in [`../AGENTS.md`](../AGENTS.md). Each row below is a defect th
 | One task per icon in a task group | Bounded in-flight window | Unbounded fan-out spiked memory by hundreds of MB |
 | Reading `NSApp` in background code | Resolve on main, pass the value | Data race; wrong appearance baked into cache |
 | `NSWorkspace.open(_:)` (sync) | `openApplication(at:configuration:)` async | Blocked main 283–963 ms |
-| `openApplication` on a path that may no longer exist | `ApplicationService.launchApplication` checks `fileExists` first and fails fast | LaunchServices shows its own system alert for a missing bundle: users saw it for apps uninstalled since the last scan, and the test run popped several |
+| `openApplication` on a path that may no longer exist | `ApplicationService.launchApplication` checks `fileExists` first and fails fast | LaunchServices shows its own system alert for a missing bundle: users saw it for apps uninstalled since the last scan, and the test run popped several. An *existing but empty* `Foo.app` directory passes the check and still pops \"File Not Found\"; tests must stub `ApplicationService.opener` (see `docs/AGENTS-tests.md`) |
 | Cell reading `appPathIndex` | Cell reading its `IconSlot` | Whole-grid redraw per icon batch |
 | `NSWorkspace.icon(forFile:)` inside a draw handler | Pre-loaded icon or shared placeholder | 13 ms per folder at paint time |
 | Recursive delete of the cache on main | Rename aside, delete in background | ~80 ms for ~900 files |
