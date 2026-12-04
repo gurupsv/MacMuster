@@ -268,23 +268,29 @@ struct GeneralSettingsPanel: View {
         .cornerRadius(SettingsLayoutMetrics.sectionContentCornerRadius)
     }
 
-    /// When the last automatic check ran and when the next one is due, so the refresh timeline is
-    /// visible without waiting for the banner. A run already due (`UpdateChecker.scheduledCheckDate`
-    /// == nil) or no run yet shows "On Next Launch", because checks only happen at launch or when the
-    /// opt-in is switched on — never a past timestamp. The minute-granular `TimelineView` re-evaluates
-    /// the row while Settings stays open, so a window left open past the interval flips to "On Next
-    /// Launch" instead of keeping a time that has already passed.
+    /// When the last check ran and when the next one becomes due, so the refresh timeline is visible
+    /// without waiting for the banner. "Due" is not "runs": checks only happen at launch or when the
+    /// opt-in is switched on, never on a timer, so the time is labelled "Next Check Due" and, once it
+    /// has passed (or when no check has succeeded yet), the row says "At Next Launch" — never a
+    /// past timestamp. The timeline ticks once, just after the due time, so a window left open
+    /// flips exactly then instead of polling and lagging by up to a polling interval.
     @ViewBuilder
     private func updateScheduleRow() -> some View {
         let checker = UpdateChecker.shared
-        TimelineView(.periodic(from: .now, by: 60)) { timeline in
+        let lastCheck = checker.lastCheckDate
+        let now = Date()
+        // +1 s: the flip must land strictly after the due instant, where `isCheckDue` is true even
+        // after floating-point rounding of `lastCheck + interval`.
+        let flipDates = [now] + (UpdateChecker.scheduledCheckDate(lastCheck: lastCheck, now: now)
+            .map { [$0.addingTimeInterval(1)] } ?? [])
+        TimelineView(.explicit(flipDates)) { timeline in
             VStack(alignment: .leading, spacing: SettingsLayoutMetrics.labelSpacingVertical) {
                 HStack(spacing: 8) {
                     Text("Last Update Check")
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                     Spacer()
-                    if let lastCheck = checker.lastCheckDate {
+                    if let lastCheck {
                         Text(lastCheck, format: .dateTime.year().month(.abbreviated).day().hour().minute())
                             .font(.system(size: 12))
                     } else {
@@ -293,21 +299,23 @@ struct GeneralSettingsPanel: View {
                             .foregroundStyle(.secondary)
                     }
                 }
+                // One element per row, so VoiceOver reads "Last Update Check, Dec 3, 6:50 PM".
+                .accessibilityElement(children: .combine)
                 HStack(spacing: 8) {
-                    Text("Next Update Check")
+                    Text("Next Check Due")
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                     Spacer()
-                    if let nextCheck = UpdateChecker.scheduledCheckDate(lastCheck: checker.lastCheckDate,
-                                                                       now: timeline.date) {
+                    if let nextCheck = UpdateChecker.scheduledCheckDate(lastCheck: lastCheck, now: timeline.date) {
                         Text(nextCheck, format: .dateTime.year().month(.abbreviated).day().hour().minute())
                             .font(.system(size: 12))
                     } else {
-                        Text("On Next Launch")
+                        Text("At Next Launch")
                             .font(.system(size: 12))
                             .foregroundStyle(.secondary)
                     }
                 }
+                .accessibilityElement(children: .combine)
             }
         }
         .padding(SettingsLayoutMetrics.sectionContentPadding)

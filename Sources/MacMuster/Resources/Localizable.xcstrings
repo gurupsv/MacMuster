@@ -157,13 +157,13 @@
     "Last Update Check" : {
       "extractionState" : "manual"
     },
-    "Next Update Check" : {
+    "Next Check Due" : {
       "extractionState" : "manual"
     },
     "Never" : {
       "extractionState" : "manual"
     },
-    "On Next Launch" : {
+    "At Next Launch" : {
       "extractionState" : "manual"
     },
     "Startup" : {

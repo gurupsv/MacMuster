@@ -72,7 +72,7 @@ final class UpdateCheckerTests: XCTestCase {
     // MARK: - Schedule timeline (issue #11: last / next update check in Settings)
 
     func testNextCheckDateIsOneIntervalAfterLastCheck() throws {
-        // Settings' "Next Update Check" must be derived from the last run and the same cadence the
+        // Settings' "Next Check Due" must be derived from the last run and the same cadence the
         // launch check uses. A fixed epoch date keeps the assertion independent of the wall clock.
         let lastCheck = Date(timeIntervalSince1970: 1_600_000_000)
         let nextCheck = try XCTUnwrap(UpdateChecker.nextCheckDate(lastCheck: lastCheck))
@@ -96,7 +96,7 @@ final class UpdateCheckerTests: XCTestCase {
         XCTAssertTrue(UpdateChecker.isCheckDue(enabled: true, lastCheck: lastCheck, now: nextCheck))
     }
 
-    // MARK: - Advertised next-run time (what the Settings "Next Update Check" row shows)
+    // MARK: - Advertised next-run time (what the Settings "Next Check Due" row shows)
 
     func testScheduledCheckDateIsTheNextRunWhileNotDue() throws {
         // The row advertises this value, so for a run that is not yet due it must be the next run:
@@ -111,7 +111,7 @@ final class UpdateCheckerTests: XCTestCase {
 
     func testScheduledCheckDateNilBeforeFirstCheck() {
         // No prior run means the first check happens at launch, so there is no future time to show;
-        // the row renders "On Next Launch" instead.
+        // the row renders "At Next Launch" instead.
         XCTAssertNil(UpdateChecker.scheduledCheckDate(lastCheck: nil,
                                                       now: Date(timeIntervalSince1970: 1_600_000_000)))
     }
@@ -144,6 +144,44 @@ final class UpdateCheckerTests: XCTestCase {
         XCTAssertEqual(scheduled.timeIntervalSince1970, now.timeIntervalSince1970 + 1)
         XCTAssertTrue(UpdateChecker.isCheckDue(enabled: true, lastCheck: lastCheck, now: scheduled))
         XCTAssertNil(UpdateChecker.scheduledCheckDate(lastCheck: lastCheck, now: scheduled))
+    }
+
+    // MARK: - Recording a check (a failed fetch is not a run)
+
+    private func release(_ version: String) throws -> UpdateChecker.Release {
+        UpdateChecker.Release(version: version,
+                              pageURL: try XCTUnwrap(URL(string: "https://github.com/gurupsv/MacMuster/releases/tag/v\(version)")))
+    }
+
+    func testFailedFetchDoesNotRecordACheck() {
+        // Offline at launch must not look like a run: the timestamp stays untouched so Settings
+        // does not claim a check happened and the next launch retries instead of waiting a day.
+        let checker = UpdateChecker.shared
+        let before = checker.lastCheckDate
+        let outcome = checker.applyCheckResult(nil, current: "1.0.0", at: Date(timeIntervalSince1970: 1_700_000_000))
+        XCTAssertEqual(outcome, .failed)
+        XCTAssertEqual(checker.lastCheckDate, before)
+        XCTAssertNil(PreferencesStore.shared.loadLastUpdateCheck())
+    }
+
+    func testFailedFetchKeepsPreviousSuccessfulCheck() throws {
+        let checker = UpdateChecker.shared
+        let first = Date(timeIntervalSince1970: 1_700_000_000)
+        _ = checker.applyCheckResult(try release("1.0.0"), current: "1.0.0", at: first)
+        _ = checker.applyCheckResult(nil, current: "1.0.0", at: first.addingTimeInterval(3600))
+        XCTAssertEqual(checker.lastCheckDate, first)
+        XCTAssertEqual(try XCTUnwrap(PreferencesStore.shared.loadLastUpdateCheck()).timeIntervalSince1970,
+                       first.timeIntervalSince1970, accuracy: 0.001)
+    }
+
+    func testSuccessfulUpToDateResponseRecordsOneTimestampEverywhere() throws {
+        let checker = UpdateChecker.shared
+        let at = Date(timeIntervalSince1970: 1_700_000_000)
+        let outcome = checker.applyCheckResult(try release("1.0.0"), current: "1.0.0", at: at)
+        XCTAssertEqual(outcome, .upToDate)
+        XCTAssertEqual(checker.lastCheckDate, at, "the observed value Settings reads")
+        XCTAssertEqual(try XCTUnwrap(PreferencesStore.shared.loadLastUpdateCheck()).timeIntervalSince1970,
+                       at.timeIntervalSince1970, accuracy: 0.001, "the value the scheduler reads")
     }
 
     // MARK: - Banner state
@@ -179,7 +217,7 @@ final class UpdateCheckerTests: XCTestCase {
     func testPersistedLastCheckDrivesNextCheckDerivation() throws {
         // Issue #11: the Settings window shows the timestamp the checker persists, and derives the
         // next run from it. That only works if the persisted `Double` round-trips back to the same
-        // instant — a lost or shifted value would show a wrong "Next Update Check".
+        // instant — a lost or shifted value would show a wrong "Next Check Due".
         let stored = Date(timeIntervalSince1970: 1_600_000_000)
         PreferencesStore.shared.saveLastUpdateCheck(stored)
         let reloaded = try XCTUnwrap(PreferencesStore.shared.loadLastUpdateCheck())

@@ -158,10 +158,18 @@ final class UpdateChecker {
         guard !isChecking, let current = currentVersion else { return .failed }
         isChecking = true
         defer { isChecking = false }
-        let checkedAt = Date()
+        return applyCheckResult(await fetchLatest(), current: current, at: Date())
+    }
+
+    /// Records a finished check. A failed fetch (`release == nil`: offline, non-200, unparsable)
+    /// leaves the last-check timestamp alone, so Settings never shows a failed attempt as a run and
+    /// the next launch retries instead of waiting out a full interval for a check that never
+    /// happened. A response, even "nothing newer", counts as a run: one timestamp feeds both the
+    /// observed `lastCheckDate` and the scheduler's persisted value.
+    func applyCheckResult(_ release: Release?, current: String, at checkedAt: Date) -> Outcome {
+        guard let release else { return .failed }
         lastCheckDate = checkedAt
         PreferencesStore.shared.saveLastUpdateCheck(checkedAt)
-        guard let release = await fetchLatest() else { return .failed }
         guard Self.isNewer(latest: release.version, than: current) else {
             availableRelease = nil
             PreferencesStore.shared.clearAvailableUpdate()
