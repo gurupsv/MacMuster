@@ -19,9 +19,17 @@ final class DirectoryWatcher {
     private var stream: FSEventStreamRef?
     private let queue = DispatchQueue(label: "com.macmuster.directory-watcher", qos: .utility)
     private let onChange: () -> Void
+    /// Reports the `.app` bundles touched by changes the rescan filter drops — churn inside a
+    /// bundle, or a change to a bundle directory itself (created/replaced/removed) — so callers
+    /// can do cheap per-app follow-up (e.g. an icon freshness re-check) without triggering a
+    /// full directory rescan. Paths are deduplicated across the batch and arrive on the same
+    /// background queue as `onChange`. Optional: watchers with no interest in bundle churn pass
+    /// nothing and keep the old behavior exactly.
+    private let onBundleChange: (([String]) -> Void)?
 
-    init(onChange: @escaping () -> Void) {
+    init(onChange: @escaping () -> Void, onBundleChange: (([String]) -> Void)? = nil) {
         self.onChange = onChange
+        self.onBundleChange = onBundleChange
     }
 
     deinit {
@@ -95,8 +103,37 @@ final class DirectoryWatcher {
     }
 
     private func handleEvents(_ paths: [String]) {
-        guard paths.contains(where: { !Self.isInsideAppBundle($0) && !Self.isDotfileChurn($0) }) else { return }
-        onChange()
+        var needsRescan = false
+        var affectedBundles: Set<String> = []
+        for path in paths where !Self.isDotfileChurn(path) {
+            // Churn inside a bundle is not an install or removal, so it stays off the rescan
+            // path (a rescan storm on routine app self-touches) — but the bundle's icon may be
+            // stale, so report which bundles were touched for cheap per-app follow-up.
+            if !Self.isInsideAppBundle(path) { needsRescan = true }
+            affectedBundles.formUnion(Self.enclosingAppBundles(path))
+        }
+        if !affectedBundles.isEmpty { onBundleChange?(Array(affectedBundles)) }
+        if needsRescan { onChange() }
+    }
+
+    /// Every `.app` bundle that contains `path`, outermost first, plus `path` itself when its own
+    /// last component names a bundle (FSEvents reports a created/replaced/removed bundle by the
+    /// bundle's path). Empty for paths outside any bundle, e.g. `/Applications`.
+    static func enclosingAppBundles(_ path: String) -> [String] {
+        // Same trailing-slash handling as `isInsideAppBundle`: FSEvents reports directories with
+        // a trailing slash, and the leading "/" component carries no name.
+        let components = (path as NSString).pathComponents.filter { $0 != "/" }
+        var bundles: [String] = []
+        var current = ""
+        for component in components.dropLast() {
+            current += "/" + component
+            if component.hasSuffix(".app") { bundles.append(current) }
+        }
+        if let last = components.last, last.hasSuffix(".app") {
+            current += "/" + last
+            bundles.append(current)
+        }
+        return bundles
     }
 
     /// Fully resolves a path, following symlinks in every component.

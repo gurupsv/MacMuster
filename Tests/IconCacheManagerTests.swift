@@ -249,6 +249,93 @@ final class IconCacheManagerTests: XCTestCase {
     }
 
 
+    // MARK: - cachedEntryBundleMtime (render-time mtime read from the .meta entry)
+
+    private func makeTempBundleDir() throws -> String {
+        let path = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MetaRead-\(UUID().uuidString).app", isDirectory: true).path
+        try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
+        return path
+    }
+
+    private func makeSolidIcon(_ color: NSColor) -> NSImage {
+        NSImage(size: NSSize(width: 32, height: 32), flipped: false) { rect in
+            color.setFill()
+            rect.fill()
+            return true
+        }
+    }
+
+    func testCachedEntryBundleMtimeReturnsNilWhenNoEntryExists() {
+        // A path that was never cached has no `.meta` file — the helper must report nil rather
+        // than fabricate a value, so callers can distinguish "nothing cached" from "stale".
+        let path = "/NonExistent/MetaRead-\(UUID().uuidString).app"
+        XCTAssertNil(IconCacheManager.shared.cachedEntryBundleMtime(for: path, appearance: .light),
+            "No cache entry should read as nil render-time mtime")
+    }
+
+    func testCachedEntryBundleMtimeReturnsTheRenderTimeMtimeRecordedByCacheIcon() throws {
+        let path = try makeTempBundleDir()
+        defer { try? FileManager.default.removeItem(atPath: path) }
+
+        IconCacheManager.shared.cacheIcon(makeSolidIcon(.gray), for: path, appearance: .light)
+
+        let recorded = try XCTUnwrap(
+            IconCacheManager.shared.cachedEntryBundleMtime(for: path, appearance: .light),
+            "After cacheIcon the .meta entry must carry a readable bundleMtime")
+        // cacheIcon stamps the entry with the mtime it statted at write time; 1 s of slack covers
+        // the sub-second truncation between the two reads.
+        let stat = try XCTUnwrap(
+            FileManager.default.attributesOfItem(atPath: path)[.modificationDate] as? Date)
+        XCTAssertEqual(recorded.timeIntervalSince1970, stat.timeIntervalSince1970, accuracy: 1.0,
+            "The recorded render-time mtime must match the bundle's mtime at cache time")
+    }
+
+    func testCachedEntryBundleMtimeKeepsRenderTimeValueAfterTheBundleChanges() throws {
+        // Pins the property `refreshIconsIfStale` depends on: this helper reports the mtime the
+        // icon was RENDERED for, not the bundle's current one. The old staleness check compared a
+        // fresh stat against `mtimeCache`, which `currentBundleModificationTime` had just written
+        // through — comparing a number with itself and never finding anything stale. Reading the
+        // `.meta` value must keep returning the pre-update mtime after the bundle moves on.
+        let path = try makeTempBundleDir()
+        defer { try? FileManager.default.removeItem(atPath: path) }
+
+        IconCacheManager.shared.cacheIcon(makeSolidIcon(.gray), for: path, appearance: .light)
+        let renderedFor = try XCTUnwrap(
+            IconCacheManager.shared.cachedEntryBundleMtime(for: path, appearance: .light))
+
+        // The "update": move the bundle 1 hour into the future.
+        try FileManager.default.setAttributes(
+            [.modificationDate: renderedFor.addingTimeInterval(3600)], ofItemAtPath: path)
+
+        let reread = try XCTUnwrap(IconCacheManager.shared.cachedEntryBundleMtime(for: path, appearance: .light))
+        XCTAssertEqual(reread.timeIntervalSince1970, renderedFor.timeIntervalSince1970, accuracy: 0.001,
+            "The helper must keep reporting the render-time mtime, not the bundle's new one")
+
+        // Unlike `cachedIcon`'s staleness path, reading never deletes: a second read still finds
+        // the entry (deciding is the caller's job).
+        XCTAssertNotNil(IconCacheManager.shared.cachedEntryBundleMtime(for: path, appearance: .light),
+            "Reading the render-time mtime must not delete the cache entry")
+    }
+
+    func testCachedEntryBundleMtimeIsScopedPerAppearance() throws {
+        // Light and dark variants are separate `.meta` entries; asking for an appearance that was
+        // never cached must read as nil, not borrow the other variant's value.
+        let path = try makeTempBundleDir()
+        defer { try? FileManager.default.removeItem(atPath: path) }
+
+        IconCacheManager.shared.cacheIcon(makeSolidIcon(.gray), for: path, appearance: .light)
+
+        XCTAssertNotNil(IconCacheManager.shared.cachedEntryBundleMtime(for: path, appearance: .light),
+            "The cached light entry must be readable")
+        XCTAssertNil(IconCacheManager.shared.cachedEntryBundleMtime(for: path, appearance: .dark),
+            "An uncached dark variant must read as nil, not the light entry's value")
+
+        IconCacheManager.shared.cacheIcon(makeSolidIcon(.black), for: path, appearance: .dark)
+        XCTAssertNotNil(IconCacheManager.shared.cachedEntryBundleMtime(for: path, appearance: .dark),
+            "After caching dark too, both variants must be readable independently")
+    }
+
     func testHexStringMatchesKnownSHA256Vector() {
         let digest = SHA256.hash(data: Data("abc".utf8))
         XCTAssertEqual(digest.hexString, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")

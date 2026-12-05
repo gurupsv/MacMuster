@@ -98,6 +98,21 @@ nonisolated final class IconCacheManager: @unchecked Sendable {
         return mtimeCache.object(forKey: appPath as NSString) as? Date
     }
 
+    /// The bundle mtime recorded in the on-disk cache entry for one path+appearance — i.e. the
+    /// mtime the cached icon was rendered for, read from the `.meta` file (the same value
+    /// `cachedIcon` validates against). Returns nil when no entry exists or it cannot be decoded;
+    /// unlike a staleness check inside `cachedIcon`, this never deletes anything — deciding is
+    /// the caller's job. Cheap enough for targeted checks: one small read, no directory scan.
+    func cachedEntryBundleMtime(for appPath: String, appearance: IconAppearance) -> Date? {
+        let cacheKey = cacheKey(for: appPath, appearance: appearance)
+        let metaURL = cacheDir.appendingPathComponent(cacheKey + ".meta", isDirectory: false)
+        guard let metaData = try? Data(contentsOf: metaURL),
+              let entry = try? JSONDecoder().decode(CacheEntry.self, from: metaData) else {
+            return nil
+        }
+        return entry.bundleMtime
+    }
+
     // "v2": the original cache key scheme truncated the path hash to its first 8 bytes, so any
     // two apps sharing an 8-character path prefix (e.g. everything under /System/Applications/
     // or /Applications/) collided on the same cache file. Using a new directory name abandons

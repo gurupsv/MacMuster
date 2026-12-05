@@ -17,7 +17,7 @@ Sources/MacMuster/Services/
 ├── ActivationManager.swift      # Global hotkey + hot corner; `HotCorner`, `HotkeyFormatter`
 ├── RecentAppsTracker.swift / RecentlyUpdatedTracker.swift / RunningAppTracker.swift
 ├── UpdateChecker.swift          # Opt-in release check (the only network code) — see Security & privacy contract
-├── DirectoryWatcher.swift       # FSEvents install/remove detection + per-bundle rewrite signals (see platform-hacks item 10)
+├── DirectoryWatcher.swift       # FSEvents install/remove detection + per-bundle rewrite signals (`onBundleChange`, routed to `LibraryScanState.scheduleIconFreshnessCheck`)
 ├── SmartFolderCatalog.swift     # 9 predefined categories (displayName + rawValue) + `sanitizedFolders` untrusted-input guard
 ├── SmartFolderAssigner.swift    # pure 3-tier classifier → `SmartFolderPlan` (bundle ID → vendor → name)
 ├── BundleInfoReader.swift       # off-main `Info.plist` → `BundleInfo` (size-capped, fails soft)
