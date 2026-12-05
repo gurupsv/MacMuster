@@ -22,6 +22,7 @@ final class UpdateChecker {
             availableRelease = Release(version: stored.version, pageURL: url)
         }
         dismissedVersion = PreferencesStore.shared.loadDismissedUpdateVersion()
+        lastCheckDate = PreferencesStore.shared.loadLastUpdateCheck()
     }
 
     struct Release: Equatable, Sendable {
@@ -38,6 +39,10 @@ final class UpdateChecker {
     /// The newest known release when it is newer than the running app. Read by the launcher banner
     /// and the Settings "Updates" section.
     private(set) var availableRelease: Release?
+    /// When the last check ran, mirrored from preferences. Observed (unlike `isChecking`) so the
+    /// Settings "Updates" section refreshes as soon as a check finishes.
+    private(set) var lastCheckDate: Date?
+
     private var dismissedVersion: String?
     @ObservationIgnored private var isChecking = false
 
@@ -113,6 +118,24 @@ final class UpdateChecker {
         return now < lastCheck || now.timeIntervalSince(lastCheck) >= minInterval
     }
 
+    /// One interval after the last run, i.e. the `minInterval` `isCheckDue` compares against. `nil`
+    /// when no check has run yet. Pure arithmetic: the Settings row asks `scheduledCheckDate` for the
+    /// time it may advertise, never this.
+    nonisolated static func nextCheckDate(lastCheck: Date?) -> Date? {
+        lastCheck?.addingTimeInterval(UpdateMetrics.automaticCheckInterval)
+    }
+
+    /// The future run the Settings window may advertise, or `nil` when the next automatic check only
+    /// happens at the next launch: no run yet, or already due by `isCheckDue` (asked, never re-derived,
+    /// so the displayed timeline cannot disagree with the scheduler). Checks run at launch or when the
+    /// opt-in is switched on, never on a timer, so a due check has no future time to show — without
+    /// this an app left running past the interval advertised a time that had already passed.
+    nonisolated static func scheduledCheckDate(lastCheck: Date?, now: Date = Date()) -> Date? {
+        guard let nextCheck = nextCheckDate(lastCheck: lastCheck),
+              !isCheckDue(enabled: true, lastCheck: lastCheck, now: now) else { return nil }
+        return nextCheck
+    }
+
     // MARK: - Network
 
     var currentVersion: String? {
@@ -135,8 +158,18 @@ final class UpdateChecker {
         guard !isChecking, let current = currentVersion else { return .failed }
         isChecking = true
         defer { isChecking = false }
-        PreferencesStore.shared.saveLastUpdateCheck(Date())
-        guard let release = await fetchLatest() else { return .failed }
+        return applyCheckResult(await fetchLatest(), current: current, at: Date())
+    }
+
+    /// Records a finished check. A failed fetch (`release == nil`: offline, non-200, unparsable)
+    /// leaves the last-check timestamp alone, so Settings never shows a failed attempt as a run and
+    /// the next launch retries instead of waiting out a full interval for a check that never
+    /// happened. A response, even "nothing newer", counts as a run: one timestamp feeds both the
+    /// observed `lastCheckDate` and the scheduler's persisted value.
+    func applyCheckResult(_ release: Release?, current: String, at checkedAt: Date) -> Outcome {
+        guard let release else { return .failed }
+        lastCheckDate = checkedAt
+        PreferencesStore.shared.saveLastUpdateCheck(checkedAt)
         guard Self.isNewer(latest: release.version, than: current) else {
             availableRelease = nil
             PreferencesStore.shared.clearAvailableUpdate()
