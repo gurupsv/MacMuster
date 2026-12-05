@@ -144,6 +144,11 @@ class LibraryScanState {
     /// Observation itself — the slots are the observable part, and handing one out must not
     /// count as a mutation.
     @ObservationIgnored private var iconSlots: [String: IconSlot] = [:]
+    /// Paths whose icon re-decode is already in flight through `refreshUpdatedAppIcons`, so a
+    /// rescan storm (or an update landing while the previous refresh runs) never stacks duplicate
+    /// decodes for the same app. Cleared when each path's refresh finishes, whether it produced
+    /// an icon or not.
+    @ObservationIgnored private var pendingIconRefreshPaths: Set<String> = []
     var isScanning = false
     private var refreshTimer: Timer?
     private var cacheRefreshTimer: Timer?
@@ -557,9 +562,9 @@ class LibraryScanState {
                 guard let currentMtime = IconCacheManager.shared.currentBundleModificationTime(for: appPath) else {
                     continue // Bundle vanished between the scan and now; pruning will collect it.
                 }
-                let cachedSec = Int(cachedMtime.timeIntervalSince1970)
-                let currentSec = Int(currentMtime.timeIntervalSince1970)
-                if cachedSec != currentSec { stale.append(app) }
+                if !IconCacheManager.shared.datesEqualIgnoringSubsecond(cachedMtime, currentMtime) {
+                    stale.append(app)
+                }
             }
             return stale
         }.value
@@ -599,8 +604,61 @@ class LibraryScanState {
         }
         RecentlyUpdatedTracker.shared.detectUpdatedApps(currentMtimesByPath: currentMtimes)
         let updated = Set(RecentlyUpdatedTracker.shared.recentlyUpdated.keys)
+        // Snapshot the previously-badged set *before* assigning `recentlyUpdatedPaths`: its
+        // `didSet` synchronously copies the new value into `recentlyUpdatedMirror`, so reading
+        // the mirror afterwards would always make this difference empty and the scan-time icon
+        // refresh below would never fire.
+        let previouslyBadged = recentlyUpdatedPaths
         if updated != recentlyUpdatedPaths {
             recentlyUpdatedPaths = updated
+        }
+
+        // The badge alone is not enough: an update usually changes the icon too, and nothing else
+        // re-checks bundle mtimes until the six-hourly `refreshCachedIcons` sweep — so the grid
+        // would keep showing the old artwork for hours. Force-refresh exactly the apps this scan
+        // flagged as updated; each app's cached mtime decides whether there is real work.
+        let newlyUpdated = updated.subtracting(previouslyBadged)
+        if !newlyUpdated.isEmpty { refreshUpdatedAppIcons(Array(newlyUpdated)) }
+    }
+
+    /// Force-refreshes the icons of `paths` (apps just flagged as recently updated). The decode
+    /// runs off the main actor; only paths whose cached icon is actually stale for the bundle on
+    /// disk are re-decoded, so an mtime bump that didn't change the artwork costs nothing beyond
+    /// the stat. No-ops while a scan is in flight — `startLoading`'s own icon pass covers those
+    /// apps and would otherwise race this one.
+    func refreshUpdatedAppIcons(_ paths: [String]) {
+        guard !isLoading, !paths.isEmpty else { return }
+        let candidates = paths.filter {
+            appPathIndex[$0] != nil && !pendingIconRefreshPaths.contains($0)
+        }
+        guard !candidates.isEmpty else { return }
+        pendingIconRefreshPaths.formUnion(candidates)
+
+        Task { @MainActor [weak self] in
+            defer { for path in candidates { self?.pendingIconRefreshPaths.remove(path) } }
+            // The staleness check reads the cache directory and stats each bundle; keep it off
+            // the main actor. `cachedIconIsStale` re-reads the mtime from disk, so a value cached
+            // by an earlier scan cannot mask the update this refresh exists for.
+            let stalePaths = await Task.detached(priority: .utility) { () -> [String] in
+                // One enumeration serves every candidate; per-path lookups would read the whole
+                // cache directory once per flagged app.
+                let newestCachedMtimeByPath = IconCacheManager.shared.newestCachedBundleMtimesByAppPath()
+                return candidates.filter { path in
+                    guard let cachedMtime = newestCachedMtimeByPath[path],
+                          let currentMtime = IconCacheManager.shared.currentBundleModificationTime(for: path) else {
+                        // No cache entry (normal load paths own it) or the bundle vanished
+                        // (pruning owns it): neither is stale for this refresh.
+                        return false
+                    }
+                    return !IconCacheManager.shared.datesEqualIgnoringSubsecond(cachedMtime, currentMtime)
+                }
+            }.value
+            guard let self, !stalePaths.isEmpty else { return }
+            // Re-resolve the apps from the live index: a scan may have replaced them mid-refresh.
+            let staleApps = stalePaths.compactMap { self.appPathIndex[$0] }
+            guard !staleApps.isEmpty else { return }
+            let refreshedIcons = await IconService.shared.loadMissingIcons(for: staleApps, force: true)
+            if !refreshedIcons.isEmpty { self.applyLoadedIcons(refreshedIcons) }
         }
     }
 
@@ -709,6 +767,34 @@ class LibraryScanState {
         updateRecentApps()
         dataVersion += 1
         updateFilteredApps()
+        refreshIconIfBundleChanged(onClickPath: path)
+    }
+
+    /// On-click icon freshness check. An app updated while MacMuster was running (or between
+    /// scans) keeps its cached icon until the next scan flags it, and `DirectoryWatcher` drops
+    /// in-bundle churn on purpose — so a click is the earliest moment we know the user is looking
+    /// at that app. If a cached icon exists for an older bundle mtime, force-refresh just this one
+    /// icon (a cold cache is *not* treated as stale — the normal load paths handle uncached apps).
+    /// The stat and any cache-directory read run off the main actor; nothing happens on a click for
+    /// an unchanged app beyond that check.
+    func refreshIconIfBundleChanged(onClickPath path: String) {
+        guard !pendingIconRefreshPaths.contains(path) else { return }
+        pendingIconRefreshPaths.insert(path)
+
+        Task { @MainActor [weak self] in
+            defer { self?.pendingIconRefreshPaths.remove(path) }
+            // Both calls touch the cache directory and stat the bundle; keep them off the main
+            // actor. `cachedIconIsStale` re-reads the mtime from disk, so a value cached by an
+            // earlier scan cannot mask the update this check exists for.
+            let isStale = await Task.detached(priority: .utility) {
+                IconCacheManager.shared.cachedIconIsStale(for: path)
+            }.value
+            guard let self else { return }
+            // Re-resolve from the live index: a scan may have replaced this app mid-check.
+            guard isStale, let app = self.appPathIndex[path] else { return }
+            let refreshedIcons = await IconService.shared.loadMissingIcons(for: [app], force: true)
+            if !refreshedIcons.isEmpty { self.applyLoadedIcons(refreshedIcons) }
+        }
     }
 
     func isRecentApp(_ path: String) -> Bool { return _recentApps.contains { $0.path == path } }

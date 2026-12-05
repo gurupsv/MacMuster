@@ -183,7 +183,7 @@ Exceptions: `ApplicationScanner` and `IconCacheManager` are `nonisolated final c
 ### Concurrency
 
 - Background: `Task.detached(priority:)` for scanning, backup read/encode/hash/write, icon-pack I/O, cache enumeration; `withTaskGroup` for icon decoding with a hard cap (`IconMetrics.maxConcurrentIconDecodes`).
-- `Timer.scheduledTimer` for periodic rescans and the 6-hourly icon staleness sweep.
+- `Timer.scheduledTimer` for periodic rescans, the 6-hourly icon staleness sweep (`LibraryScanState.refreshCachedIcons`, backstop only), and the event-driven icon refreshes: scan-time force-refresh of newly-flagged updates (`updateRecentlyUpdatedBadges` → `refreshUpdatedAppIcons`) and on-click bundle-mtime check (`recordAppLaunch` → `refreshIconIfBundleChanged`).
 - FSEvents callbacks arrive on a private queue; `DirectoryWatcher` hops back; rescans debounce 1 s.
 - `@Sendable` observer closures extract values before hopping with `Task { @MainActor in … }`.
 

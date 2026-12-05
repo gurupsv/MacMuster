@@ -395,6 +395,42 @@ nonisolated final class IconCacheManager: @unchecked Sendable {
             .map { ($0.appPath, $0.bundleMtime) }
     }
 
+    /// The bundle mtime each cached icon on disk was rendered for, or nil when `appPath` has no
+    /// cache entry. When several entries survive (e.g. a light and a dark variant), the newest is
+    /// returned so the result reads as fresh as its freshest entry — matching how
+    /// `refreshCachedIcons` dedupes the enumeration — and an app is therefore never re-decoded
+    /// forever because of one lagging duplicate.
+    func cachedBundleMtime(for appPath: String) -> Date? {
+        allCacheEntries()
+            .filter { $0.appPath == appPath }
+            .map(\.bundleMtime)
+            .max()
+    }
+
+    /// The same newest-rendered-mtime map as `cachedBundleMtime`, for every cached app at once,
+    /// from a single cache-directory enumeration. Callers that check staleness for many paths in
+    /// one pass (e.g. an update wave) use this instead of per-path lookups, which would enumerate
+    /// and meta-read the whole directory once per path. Call from a background task.
+    func newestCachedBundleMtimesByAppPath() -> [String: Date] {
+        var newest: [String: Date] = [:]
+        for entry in allCacheEntries() {
+            if let existing = newest[entry.appPath], existing >= entry.bundleMtime { continue }
+            newest[entry.appPath] = entry.bundleMtime
+        }
+        return newest
+    }
+
+    /// Whether a cached icon for `appPath` was rendered for an older bundle version than the one
+    /// on disk now. The comparison uses the same whole-second granularity as every freshness check
+    /// in this class (`datesEqualIgnoringSubsecond`), so a subsecond mtime bump is not mistaken
+    /// for an update. A nil current mtime (bundle vanished) or no cache entry means "nothing to
+    /// refresh" — pruning and the normal load paths handle those cases.
+    func cachedIconIsStale(for appPath: String) -> Bool {
+        guard let cachedMtime = cachedBundleMtime(for: appPath),
+              let currentMtime = currentBundleModificationTime(for: appPath) else { return false }
+        return !datesEqualIgnoringSubsecond(cachedMtime, currentMtime)
+    }
+
     private func pruneDeleted(entries: [CacheEntry], currentAppPaths: Set<String>) {
         // Enumerate across *all* appearances, not just the current one — otherwise a deleted
         // app whose only cached variant belongs to the other appearance is never reclaimed.
@@ -486,7 +522,11 @@ nonisolated final class IconCacheManager: @unchecked Sendable {
         return mtime
     }
 
-    private func datesEqualIgnoringSubsecond(_ d1: Date, _ d2: Date) -> Bool {
+    /// Whether two bundle mtimes describe the same version, comparing at whole-second granularity.
+    /// Internal (was private) so `LibraryScanState.refreshCachedIcons` applies the exact same
+    /// tolerance when it decides whether an app's icon needs re-decoding — a looser comparison
+    /// there would disagree with this class's own staleness check and re-decode icons for nothing.
+    func datesEqualIgnoringSubsecond(_ d1: Date, _ d2: Date) -> Bool {
         // Compare only to the second (ignore subsecond precision)
         return Int(d1.timeIntervalSince1970) == Int(d2.timeIntervalSince1970)
     }

@@ -43,6 +43,16 @@ class ApplicationService {
                 let success = error == nil
                 if success {
                     appModel?.recordAppLaunch(at: path)
+                } else {
+                    // The click still counts as "the user is looking at this app" even when the
+                    // launch failed (e.g. a broken update): run the same on-click icon freshness
+                    // check `recordAppLaunch` performs, so an updated bundle's new icon shows up
+                    // without waiting for the next scan or the six-hourly sweep. Prefer the
+                    // injected model so the check runs against the library that owns this launch;
+                    // fall back to the app-wide one when no model was supplied (the keyboard
+                    // launch path, whose completion covers only successful launches).
+                    let target = appModel?.library ?? AppModelContainer.shared.appModel.library
+                    target.refreshIconIfBundleChanged(onClickPath: path)
                 }
                 onComplete(success)
             }
