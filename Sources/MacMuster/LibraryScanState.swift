@@ -458,6 +458,21 @@ class LibraryScanState {
         patchCachedDisplayedIcons(appIcons: iconsByPath, folderIcons: folderIcons)
     }
 
+#if DEBUG
+    /// Test-only seam for `applyLoadedIcons`: the per-app refresh's publish step is private and
+    /// only reachable through a full off-main reload (rasterization), so tests drive this to pin
+    /// that the fresh icon lands in the index and survives an index rebuild.
+    func applyLoadedIconsForTesting(_ loadedIcons: [(String, NSImage)]) {
+        applyLoadedIcons(loadedIcons)
+    }
+
+    /// Test-only seam for `rebuildAppPathIndex`, same reason as above: a rescan's slot sync is
+    /// the second half of the reversion interleaving the publish test pins.
+    func rebuildAppPathIndexForTesting() {
+        rebuildAppPathIndex()
+    }
+#endif
+
     /// Regenerates folder composites and pushes each to its tile's `IconSlot`. Every composite
     /// regeneration goes through here, so a folder tile's slot never lags the composite cache.
     @discardableResult
@@ -557,9 +572,7 @@ class LibraryScanState {
                 guard let currentMtime = IconCacheManager.shared.currentBundleModificationTime(for: appPath) else {
                     continue // Bundle vanished between the scan and now; pruning will collect it.
                 }
-                let cachedSec = Int(cachedMtime.timeIntervalSince1970)
-                let currentSec = Int(currentMtime.timeIntervalSince1970)
-                if cachedSec != currentSec { stale.append(app) }
+                if Self.mtimesDiffer(cachedMtime, currentMtime) { stale.append(app) }
             }
             return stale
         }.value
@@ -582,6 +595,92 @@ class LibraryScanState {
                 if slot.icon !== app.icon { slot.icon = app.icon }
             } else {
                 iconSlots[path] = makeSlot(icon: app.icon, path: path)
+            }
+        }
+    }
+
+    /// True when the two bundle mtimes fall in different whole seconds — the same truncation the
+    /// icon cache applies when it records entry times (`datesEqualIgnoringSubsecond`), so a rescan,
+    /// the periodic sweep and the per-app check all agree on what "changed" means. A sub-second
+    /// drift inside one second is filesystem noise; anything crossing a second boundary counts.
+    nonisolated static func mtimesDiffer(_ lhs: Date, _ rhs: Date) -> Bool {
+        Int(lhs.timeIntervalSince1970) != Int(rhs.timeIntervalSince1970)
+    }
+
+    /// True when the bundle at `appPath` has moved on since its icon was last rendered — by more
+    /// than the one-second granularity the cache records mtimes at, so filesystem noise and a real
+    /// update are not confused. Returns the fresh mtime to stamp the new render with; nil when
+    /// there is nothing cached (never stale) or no stat could be read (fail soft). Off-main only:
+    /// this stats the bundle.
+    nonisolated func updatedIconIfStale(for appPath: String) -> Date? {
+        guard let renderedFor = IconCacheManager.shared.newestCachedVariantMtime(for: appPath),
+              let currentMtime = IconCacheManager.shared.currentBundleModificationTime(for: appPath),
+              Self.mtimesDiffer(renderedFor, currentMtime) else { return nil }
+        return currentMtime
+    }
+
+    /// Evicts one app's cached icons, force-reloads them from the bundle and publishes the new
+    /// icon through `applyLoadedIcons`. Shared by both refresh paths so they cannot drift apart.
+    /// `stampedWith` is the mtime captured before rasterizing; storing it keeps the next check
+    /// from re-rasterizing. Off-main only: does file deletions and may rasterize. The publish hop
+    /// onto the main actor runs the same machinery every other icon path uses — index, slots,
+    /// folder composites and warm display cache all stay in step with the new bitmap.
+    nonisolated private func reloadIcon(for appPath: String, stampedWith currentMtime: Date, appearance: IconAppearance) async {
+        // Drop the stale entry first so the force load below cannot be short-circuited by it,
+        // and so a failed reload does not leave an old bitmap behind.
+        IconCacheManager.shared.invalidateCachedIcons(for: appPath)
+        let placeholder = Application(id: appPath, name: "", path: appPath, installationDate: Date(), isFolder: false)
+        let icon = await IconService.shared.loadMissingIcons(for: [placeholder], force: true).first?.1
+        guard let icon else { return }
+        // The mtime was captured before rasterizing; if the bundle moved again meanwhile a
+        // later check will catch it.
+        IconCacheManager.shared.cacheIcon(icon, for: appPath, appearance: appearance, bundleMtime: currentMtime)
+        await MainActor.run { [weak self] in
+            guard let self else { return }
+            // Only publish while the path is still indexed; `applyLoadedIcons` skips unknown
+            // paths, so this keeps a removed app from resurrecting index entries.
+            guard self.appPathIndex[appPath] != nil else { return }
+            self.applyLoadedIcons([(appPath, icon)])
+        }
+    }
+
+    /// Re-reads the bundle mtime for one app and force-reloads its icon when it has moved.
+    /// Called on launch so an updated app's new icon is visible without waiting for the periodic
+    /// sweep or a rescan. Must be called from the main actor; the heavy work runs in a detached task.
+    func refreshIconIfUpdated(for appPath: String) {
+        // Appearance resolved here on the caller's main actor — a background thread must not read
+        // `NSApp` (same rule as `refreshCachedIcons`).
+        let appearance = IconAppearance.current
+        Task.detached(priority: .utility) { [weak self] in
+            guard let self else { return }
+            // Re-check off the main actor; the caller is on it, and this stats the bundle.
+            guard let currentMtime = self.updatedIconIfStale(for: appPath) else { return }
+            await self.reloadIcon(for: appPath, stampedWith: currentMtime, appearance: appearance)
+        }
+    }
+
+    /// Force-reloads the icons of apps whose bundle mtime moved since their icon was rendered —
+    /// an update that changed the app's icon. One `stat` per cached path, no rasterization for
+    /// anything untouched; a stale one is evicted, re-rasterized off-main and published through
+    /// `applyLoadedIcons` (index, slot, folder composites). Called after each rescan so an updated
+    /// app shows its new icon as soon as the update is observed on disk. Cheap when nothing
+    /// changed: one stat per cached path. Must be called from the main actor; it stats every
+    /// bundle and may rasterize in a detached task.
+    func refreshUpdatedIcons() {
+        // Appearance resolved on the caller's main actor — the detached task below must not read
+        // `NSApp`.
+        let appearance = IconAppearance.current
+        Task.detached(priority: .utility) { [weak self] in
+            guard let self else { return }
+            var stale: [(String, Date)] = []
+            let apps = await MainActor.run { self.displayOrder }
+            for app in apps where !app.isFolder {
+                if let currentMtime = self.updatedIconIfStale(for: app.path) {
+                    stale.append((app.path, currentMtime))
+                }
+            }
+            for (appPath, currentMtime) in stale {
+                await self.reloadIcon(for: appPath, stampedWith: currentMtime, appearance: appearance)
             }
         }
     }
@@ -641,6 +740,17 @@ class LibraryScanState {
             let hasChanged = allDirs.contains { currentMtimes[$0] != cache.dirMtimes[$0] }
             if !hasChanged && Date().timeIntervalSince(cache.timestamp) < (settings?.refreshInterval ?? ScanMetrics.refreshIntervalDefault) * 2 { return }
         }
+
+        // An update rewrites the bundle, so its mtime moved — but this rescan preserves loaded
+        // icons and `loadMissingIcons` only fills nil ones, so nothing on this path would ever
+        // reload the new icon (the periodic sweep is hours away). Compare each displayed app's
+        // recorded cache mtime against the bundle now; force-reload just the ones that moved.
+        // Cheap when nothing changed: one stat per cached path. This must run for filesystem-
+        // driven scans too — an update observed via FSEvents arrives as `.fileSystemEvent`, which
+        // skips the staleness guard above, and every scan refreshes `scanCache` below, so a later
+        // scheduled tick would see "no change" and never trigger it either.
+        if reason != .userRequested { refreshUpdatedIcons() }
+
         let result = await Task.detached(priority: .utility) {
             ApplicationScanner.shared.scanDirectories(directories: allDirs)
         }.value

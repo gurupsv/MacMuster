@@ -325,6 +325,11 @@ class AppModel {
     func launchAndDismiss(_ app: Application) {
         launchingAppPath = app.path
 
+        // An update may have landed since the last scan; clicking is a natural moment to re-check
+        // this one app's icon. The check stats the bundle and only rasterizes on a real change,
+        // so it stays off the launch path's timing budget (see `refreshIconIfUpdated`).
+        library.refreshIconIfUpdated(for: app.path)
+
         let feedbackDuration: UInt64 = shouldReduceMotion ? 0 : LaunchMetrics.dismissFeedbackNanoseconds
         let dismissTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: feedbackDuration)

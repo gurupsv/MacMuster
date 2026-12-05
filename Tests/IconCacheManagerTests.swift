@@ -248,6 +248,137 @@ final class IconCacheManagerTests: XCTestCase {
         XCTAssertNil(IconCacheManager.shared.cachedMtime(for: path), "clearAll should reset the mtime cache")
     }
 
+    // MARK: - newestCachedVariantMtime (per-app staleness input)
+
+    /// A temp directory stands in for an app bundle — the cache only ever stats the path.
+    private func makeTempBundlePath(label: String) throws -> String {
+        let path = FileManager.default.temporaryDirectory
+            .appendingPathComponent("NewestVariant-\(label)-\(UUID().uuidString).app", isDirectory: true).path
+        try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
+        return path
+    }
+
+    private func makeSolidIcon(_ color: NSColor, size: CGFloat) -> NSImage {
+        NSImage(size: NSSize(width: size, height: size), flipped: false) { rect in
+            color.setFill()
+            rect.fill()
+            return true
+        }
+    }
+
+    func testNewestCachedVariantMtimeIsNilWhenNothingIsCached() throws {
+        let path = try makeTempBundlePath(label: "empty")
+        defer {
+            IconCacheManager.shared.invalidateCachedIcons(for: path)
+            try? FileManager.default.removeItem(atPath: path)
+        }
+
+        XCTAssertNil(IconCacheManager.shared.newestCachedVariantMtime(for: path),
+            "A path with no cached variant has nothing to go stale — this reads as 'never refresh'")
+    }
+
+    func testNewestCachedVariantMtimeReturnsTheStampOfACachedVariant() throws {
+        let path = try makeTempBundlePath(label: "single")
+        defer {
+            IconCacheManager.shared.invalidateCachedIcons(for: path)
+            try? FileManager.default.removeItem(atPath: path)
+        }
+        // An explicit pre-raster mtime pins the stamp exactly instead of depending on when the
+        // temp directory happened to be created.
+        let renderedFor = Date(timeIntervalSince1970: 1_600_000_000)
+
+        IconCacheManager.shared.cacheIcon(makeSolidIcon(.red, size: 32), for: path, appearance: .light, bundleMtime: renderedFor)
+
+        XCTAssertEqual(IconCacheManager.shared.newestCachedVariantMtime(for: path)?.timeIntervalSince1970 ?? -1,
+            renderedFor.timeIntervalSince1970, accuracy: 0.001,
+            "The newest variant stamp must be the mtime the cached variant was rendered for")
+    }
+
+    func testNewestCachedVariantMtimeTakesTheNewestAcrossAppearances() throws {
+        let path = try makeTempBundlePath(label: "both")
+        defer {
+            IconCacheManager.shared.invalidateCachedIcons(for: path)
+            try? FileManager.default.removeItem(atPath: path)
+        }
+        // The realistic sequence behind the fix: the light variant was rendered for an old version
+        // of the bundle, then a dark render landed after the update moved the mtime. Staleness must
+        // compare against the *newest* stamp — picking the light one would re-render on every launch.
+        let oldStamp = Date(timeIntervalSince1970: 1_600_000_000)
+        let newStamp = oldStamp.addingTimeInterval(5000)
+
+        IconCacheManager.shared.cacheIcon(makeSolidIcon(.red, size: 32), for: path, appearance: .light, bundleMtime: oldStamp)
+        IconCacheManager.shared.cacheIcon(makeSolidIcon(.blue, size: 32), for: path, appearance: .dark, bundleMtime: newStamp)
+
+        XCTAssertEqual(IconCacheManager.shared.newestCachedVariantMtime(for: path)?.timeIntervalSince1970 ?? -1,
+            newStamp.timeIntervalSince1970, accuracy: 0.001,
+            "With variants stamped at different mtimes the newest one must win")
+    }
+
+    func testNewestCachedVariantMtimeIgnoresOtherPaths() throws {
+        let pathA = try makeTempBundlePath(label: "a")
+        let pathB = try makeTempBundlePath(label: "b")
+        defer {
+            IconCacheManager.shared.invalidateCachedIcons(for: pathA)
+            IconCacheManager.shared.invalidateCachedIcons(for: pathB)
+            try? FileManager.default.removeItem(atPath: pathA)
+            try? FileManager.default.removeItem(atPath: pathB)
+        }
+        let stampForA = Date(timeIntervalSince1970: 1_600_000_000)
+
+        IconCacheManager.shared.cacheIcon(makeSolidIcon(.red, size: 32), for: pathA, appearance: .light, bundleMtime: stampForA)
+
+        XCTAssertNil(IconCacheManager.shared.newestCachedVariantMtime(for: pathB),
+            "Caching one app must not make another app look stale")
+    }
+
+    // MARK: - invalidateCachedIcons (per-app eviction on update)
+
+    func testInvalidateCachedIconsRemovesMemoryAndDiskEntriesForThatPathOnly() throws {
+        let pathA = try makeTempBundlePath(label: "invalidate-a")
+        let pathB = try makeTempBundlePath(label: "invalidate-b")
+        defer {
+            IconCacheManager.shared.invalidateCachedIcons(for: pathA)
+            IconCacheManager.shared.invalidateCachedIcons(for: pathB)
+            try? FileManager.default.removeItem(atPath: pathA)
+            try? FileManager.default.removeItem(atPath: pathB)
+        }
+
+        // cacheIcon with the default mtime stamps each entry and writes it to disk.
+        IconCacheManager.shared.cacheIcon(makeSolidIcon(.red, size: 32), for: pathA, appearance: .light)
+        IconCacheManager.shared.cacheIcon(makeSolidIcon(.blue, size: 32), for: pathB, appearance: .light)
+        XCTAssertNotNil(IconCacheManager.shared.cachedIcon(for: pathA, appearance: .light), "Precondition: A is cached")
+        XCTAssertNotNil(IconCacheManager.shared.cachedIcon(for: pathB, appearance: .light), "Precondition: B is cached")
+
+        IconCacheManager.shared.invalidateCachedIcons(for: pathA)
+
+        // Memory layer gone...
+        XCTAssertNil(IconCacheManager.shared.newestCachedVariantMtime(for: pathA),
+            "Invalidate must drop the memory variant stamp so staleness checks see nothing cached")
+        XCTAssertNil(IconCacheManager.shared.cachedMtime(for: pathA),
+            "Invalidate must drop the recorded mtime for the evicted path")
+        // ...and disk gone too — a nil here would only prove the memory layer was cleared, since
+        // `cachedIcon` falls back to re-decoding from disk.
+        XCTAssertNil(IconCacheManager.shared.cachedAppPaths(appearance: .light).first(where: { $0.appPath == pathA }),
+            "Invalidate must remove the on-disk entry for the evicted path, not just the memory one")
+        // The other app is untouched — invalidation is per-path.
+        XCTAssertNotNil(IconCacheManager.shared.cachedAppPaths(appearance: .light).first(where: { $0.appPath == pathB }),
+            "Invalidating one app must leave every other app's entries in place")
+    }
+
+    func testInvalidateCachedIconsForUncachedPathIsANoOp() throws {
+        let path = try makeTempBundlePath(label: "invalidate-noop")
+        defer {
+            IconCacheManager.shared.invalidateCachedIcons(for: path)
+            try? FileManager.default.removeItem(atPath: path)
+        }
+
+        // Must not trap or throw; invalidating a path that was never cached is a normal case
+        // (an app whose icon load failed, then got updated).
+        IconCacheManager.shared.invalidateCachedIcons(for: path)
+
+        XCTAssertNil(IconCacheManager.shared.newestCachedVariantMtime(for: path))
+    }
+
 
     func testHexStringMatchesKnownSHA256Vector() {
         let digest = SHA256.hash(data: Data("abc".utf8))

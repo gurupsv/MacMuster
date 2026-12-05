@@ -98,6 +98,23 @@ nonisolated final class IconCacheManager: @unchecked Sendable {
         return mtimeCache.object(forKey: appPath as NSString) as? Date
     }
 
+    /// The newest mtime recorded for `appPath` among its cached icon variants — the version of
+    /// the bundle each variant was rendered for. A pure cache read (never touches disk); callers
+    /// deciding staleness compare it against a fresh `currentBundleModificationTime`. Returns nil
+    /// when no variant has been cached *in memory* — after a relaunch or an NSCache eviction, a
+    /// disk-only variant reads as "nothing to go stale". That gap is acceptable: any render that
+    /// promotes the entry back into memory re-stamps it, and `refreshCachedIcons`'s six-hourly
+    /// sweep checks staleness from the on-disk .meta files directly.
+    func newestCachedVariantMtime(for appPath: String) -> Date? {
+        let memKeyPrefix = "\(appPath)_"
+        var newest: Date?
+        for appearance in IconAppearance.allCases {
+            guard let renderedFor = memoryEntryMtime.object(forKey: (memKeyPrefix + appearance.rawValue) as NSString) as? Date else { continue }
+            if newest == nil || renderedFor > newest! { newest = renderedFor }
+        }
+        return newest
+    }
+
     // "v2": the original cache key scheme truncated the path hash to its first 8 bytes, so any
     // two apps sharing an 8-character path prefix (e.g. everything under /System/Applications/
     // or /Applications/) collided on the same cache file. Using a new directory name abandons
@@ -376,6 +393,15 @@ nonisolated final class IconCacheManager: @unchecked Sendable {
             memoryCache.removeObject(forKey: memKey)
             memoryEntryMtime.removeObject(forKey: memKey)
         }
+    }
+
+    /// Drops every cached variant of one app — memory and disk — so the next read must
+    /// re-rasterize from the bundle. Used when a rescan observes the bundle's mtime move:
+    /// the mtime checks in `cachedIcon` would already treat the entry as stale, but this frees
+    /// the old bitmap immediately instead of waiting for that lazy path.
+    func invalidateCachedIcons(for appPath: String) {
+        deleteCacheAllAppearances(for: appPath)
+        mtimeCache.removeObject(forKey: appPath as NSString)
     }
 
     /// Deletes cache entries for apps that no longer exist on disk.
