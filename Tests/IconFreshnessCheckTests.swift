@@ -303,8 +303,8 @@ final class IconFreshnessCheckTests: XCTestCase {
                        "The in-flight entry must remove itself when the check finishes")
     }
 
-    func testCleanupCancelsInFlightFreshnessChecks() async throws {
-        // Lifecycle: quitting (or a settings teardown) must not leave freshness tasks running.
+    func testCleanupClearsInFlightFreshnessChecks() async throws {
+        // Lifecycle: quitting (or a settings teardown) must not leave stale in-flight entries.
         let path = try makeBundle()
         library.setApplications([makeApp("Quitter", at: path)])
 
@@ -314,6 +314,6 @@ final class IconFreshnessCheckTests: XCTestCase {
         library.cleanupTimerAndObservers()
 
         XCTAssertTrue(inFlightPaths(library).isEmpty,
-                      "cleanupTimerAndObservers must cancel and clear all in-flight checks")
+                      "cleanupTimerAndObservers must clear all in-flight checks")
     }
 }

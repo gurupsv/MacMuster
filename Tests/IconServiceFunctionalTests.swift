@@ -11,9 +11,10 @@ final class IconServiceFunctionalTests: XCTestCase {
         service = IconService.shared
     }
 
-    private func makeApp(_ name: String, path: String = "/Applications/Test.app") -> Application {
+    private func makeApp(_ name: String, path: String = "/Applications/Test.app",
+                         installationDate: Date = Date()) -> Application {
         Application(id: path, name: name, path: path, icon: nil,
-                   installationDate: Date(), isFolder: false, containedApps: nil, bundleDescription: nil)
+                   installationDate: installationDate, isFolder: false, containedApps: nil, bundleDescription: nil)
     }
 
     // MARK: - loadMissingIcons
@@ -125,11 +126,11 @@ final class IconServiceFunctionalTests: XCTestCase {
         let app1 = makeApp("App1", path: "/Applications/App1.app")
         let app2 = makeApp("App2", path: "/Applications/App2.app")
 
-        let icon1 = NSImage()
-        let loadedIcons = [app1.path: icon1]
+        var loaded1 = app1
+        loaded1.icon = NSImage()
 
         let result = service.applicationsPreservingLoadedIcons(
-            from: [app1, app2], loadedIconsByPath: loadedIcons)
+            from: [app1, app2], previousApps: [loaded1, app2])
 
         XCTAssertEqual(result.count, 2,
             "Result should include all apps")
@@ -142,16 +143,34 @@ final class IconServiceFunctionalTests: XCTestCase {
         let app2 = makeApp("App2", path: "/Applications/App2.app")
         let app3 = makeApp("App3", path: "/Applications/App3.app")
 
-        let icon1 = NSImage()
-        let loadedIcons = [app1.path: icon1]
+        var loaded1 = app1
+        loaded1.icon = NSImage()
 
         // New app (app3) that doesn't have a loaded icon
         let result = service.applicationsPreservingLoadedIcons(
-            from: [app1, app2, app3], loadedIconsByPath: loadedIcons)
+            from: [app1, app2, app3], previousApps: [loaded1, app2])
 
         XCTAssertNotNil(result[0].icon)
         XCTAssertNil(result[2].icon,
             "App3 (new) should not get a fabricated icon")
+    }
+
+    func testApplicationsPreservingLoadedIconsDropsIconOfUpdatedApp() {
+        // Regression: a rescan carried the pre-update icon onto an app whose bundle mtime had
+        // moved, so `loadMissingIcons` skipped it and the old artwork stayed for hours.
+        let before = makeApp("App1", path: "/Applications/App1.app", installationDate: Date(timeIntervalSince1970: 1_000))
+        var loaded = before
+        loaded.icon = NSImage()
+        let unchanged = makeApp("App2", path: "/Applications/App2.app", installationDate: Date(timeIntervalSince1970: 1_000))
+        var loadedUnchanged = unchanged
+        loadedUnchanged.icon = NSImage()
+        let updated = makeApp("App1", path: "/Applications/App1.app", installationDate: Date(timeIntervalSince1970: 2_000))
+
+        let result = service.applicationsPreservingLoadedIcons(
+            from: [updated, unchanged], previousApps: [loaded, loadedUnchanged])
+
+        XCTAssertNil(result[0].icon, "An updated bundle must come through icon-less so it reloads")
+        XCTAssertNotNil(result[1].icon, "An unchanged bundle keeps its decoded icon")
     }
 
     // MARK: - generateFolderIcon

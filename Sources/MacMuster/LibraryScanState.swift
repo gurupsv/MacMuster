@@ -42,15 +42,11 @@ class LibraryScanState {
     }
     private var scanCache: ScanCache?
 
-    /// Per-path icon-freshness checks currently in flight, so repeated clicks on one app don't
-    /// stack duplicate decodes. Entries remove themselves when their task finishes.
-    @ObservationIgnored private var iconFreshnessTasks: [String: Task<Void, Never>] = [:]
-    /// Set of paths whose freshness check is in flight. Separate from `iconFreshnessTasks` so the
-    /// task's own closure can remove its entry without referencing itself (which Swift rejects as
-    /// use-before-declaration).
+    /// Paths whose icon-freshness check is in flight, so repeated clicks on one app don't stack
+    /// duplicate decodes. Each check removes its own path when it finishes. No task handles are
+    /// kept: a check is one `stat` and one small read, so cancelling it on teardown buys nothing,
+    /// and a stray duplicate after `cleanupTimerAndObservers` clears the set is harmless.
     @ObservationIgnored private var iconFreshnessPathsInFlight: Set<String> = []
-    /// Per-path generation counter; lets a finishing check tell whether it is still the current one.
-    @ObservationIgnored private var iconFreshnessGenerations: [String: Int] = [:]
     var hiddenAppPaths: Set<String> = [] {
         didSet { dataVersion += 1; PreferencesStore.shared.saveHiddenApps(hiddenAppPaths); updateFilteredApps() }
     }
@@ -355,14 +351,6 @@ class LibraryScanState {
             }
             guard let self, !Task.isCancelled else { return }
 
-            // An update rewriting a bundle in place (same name, new contents) is filtered out of
-            // the rescan path and handled by `DirectoryWatcher`'s `onBundleChange` hook instead;
-            // this covers updates that replace the whole bundle directory. Re-check the mtime of
-            // every app on screen (one stat each) so an updated app's icon is replaced here too
-            // instead of waiting out the six-hourly `refreshCachedIcons` sweep; a no-op when
-            // nothing changed.
-            await self.refreshIconsIfStale(for: self.displayOrder.map(\.path))
-
             // `refreshDisplayOrder` drops the request outright if a scan is already running, so
             // wait one out rather than losing the event that prompted this. Polls on
             // `scanCompletionPollNanoseconds`, not `delay`/`installSettleNanoseconds` — those are
@@ -382,8 +370,6 @@ class LibraryScanState {
         cacheRefreshTimer = nil
         pendingRescanTask?.cancel()
         pendingRescanTask = nil
-        for task in iconFreshnessTasks.values { task.cancel() }
-        iconFreshnessTasks.removeAll()
         iconFreshnessPathsInFlight.removeAll()
         directoryWatcher?.stop()
         directoryWatcher = nil
@@ -601,9 +587,10 @@ class LibraryScanState {
     /// Re-checks the icon of one app against its bundle's current mtime and re-decodes it when
     /// the bundle changed since the icon was cached. The targeted counterpart to the sweep in
     /// `refreshCachedIcons`, for the moments an update is actually signalled: a filesystem event
-    /// touching a bundle (an app being updated), a rescan after directory churn, and a launch
-    /// click. Cheap when nothing changed — one `stat` per path, no re-decode — so it can run on
-    /// every FSEvents batch and every click.
+    /// touching a bundle (an app being updated) and a launch click. Rescans need no hook: an
+    /// updated bundle loses its carried-forward icon there and reloads. Cheap when nothing
+    /// changed — one `stat` per path, no re-decode — so it can run on every FSEvents batch and
+    /// every click.
     func refreshIconsIfStale(for paths: [String]) async {
         let apps = paths.compactMap { appPathIndex[$0] }
         guard !apps.isEmpty else { return }
@@ -633,20 +620,10 @@ class LibraryScanState {
     func scheduleIconFreshnessCheck(for paths: [String]) {
         for path in paths where !iconFreshnessPathsInFlight.contains(path) {
             iconFreshnessPathsInFlight.insert(path)
-            let generation = (iconFreshnessGenerations[path] ?? 0) + 1
-            iconFreshnessGenerations[path] = generation
-            // The closure cannot reference `task` (use-before-declaration), so it checks the
-            // generation counter instead: only clean up if no newer check took over this path.
-            let task = Task { @MainActor [weak self] in
+            Task { @MainActor [weak self] in
                 await self?.refreshIconsIfStale(for: [path])
-                guard let self else { return }
-                if iconFreshnessGenerations[path] == generation,
-                   !Task.isCancelled {
-                    iconFreshnessTasks.removeValue(forKey: path)
-                    iconFreshnessPathsInFlight.remove(path)
-                }
+                self?.iconFreshnessPathsInFlight.remove(path)
             }
-            iconFreshnessTasks[path] = task
         }
     }
 
@@ -743,15 +720,7 @@ class LibraryScanState {
             IconCacheManager.shared.clearAll()
             freshApps = result.apps
         } else {
-            // Two entries for one path would mean the same icon twice, so either wins.
-            let preservedIcons = Dictionary(
-                displayOrder.compactMap { app -> (String, NSImage)? in
-                    guard let icon = app.icon else { return nil }
-                    return (app.path, icon)
-                },
-                uniquingKeysWith: { first, _ in first }
-            )
-            freshApps = IconService.shared.applicationsPreservingLoadedIcons(from: result.apps, loadedIconsByPath: preservedIcons)
+            freshApps = IconService.shared.applicationsPreservingLoadedIcons(from: result.apps, previousApps: displayOrder)
         }
         self.displayOrder = self.sortedApplications(freshApps)
         rebuildAppPathIndex()

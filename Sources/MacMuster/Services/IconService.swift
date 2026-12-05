@@ -206,11 +206,24 @@ final class IconService {
         return order
     }
     
-    func applicationsPreservingLoadedIcons(from scannedApps: [Application], loadedIconsByPath: [String: NSImage]) -> [Application] {
-        scannedApps.map { scannedApp in
+    /// Carries each app's already-decoded icon from `previousApps` onto the fresh scan — but only
+    /// while the bundle is unchanged. An updated app (new `installationDate`, which is the bundle
+    /// mtime) must come through icon-less: carrying the old icon forward is what made
+    /// `loadMissingIcons` skip it, so the grid kept the pre-update artwork until the six-hourly
+    /// sweep. Left icon-less, it reloads through `cachedIcon`, whose own mtime check re-decodes.
+    func applicationsPreservingLoadedIcons(from scannedApps: [Application], previousApps: [Application]) -> [Application] {
+        // Two entries for one path would mean the same icon twice, so either wins.
+        let previousByPath = Dictionary(
+            previousApps.compactMap { app -> (String, Application)? in
+                app.icon == nil ? nil : (app.path, app)
+            },
+            uniquingKeysWith: { first, _ in first }
+        )
+        return scannedApps.map { scannedApp in
             var app = scannedApp
-            if app.icon == nil, let loadedIcon = loadedIconsByPath[app.path] {
-                app.icon = loadedIcon
+            if app.icon == nil, let previous = previousByPath[app.path],
+               previous.installationDate == app.installationDate {
+                app.icon = previous.icon
             }
             return app
         }
