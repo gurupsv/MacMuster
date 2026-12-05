@@ -97,7 +97,7 @@ Area detail lives in `docs/`. Open the file for the area you are touching:
 | Glass material (Classic / Liquid Glass / low-GPU) | `VisualEffectBackground` (`ContentView.swift`: `structure` decides which views exist, `rebuild` only when it changes, `refreshColors` in place) + `OverlayWindowManager.applyBackgroundColor`; Liquid Glass is `#available(macOS 26)` only; platform hack 7 |
 | Scroll-edge fade/blur/taper | `ScrollEdgeEffect` (pure curve + `.scrollEdgeEffect(active:)` modifier, applied at the end of `AppGridCell`) → `ScrollEdgeMetrics` → `SettingsAppearance.isScrollEdgeEffectActive` (off under Low-GPU glass / Reduce Motion) |
 | Settings window | `SettingsWindowManager` + `SettingsContentView`; window title: platform hack 1 |
-| Update check (opt-in) | `UpdateChecker` (pure parse/compare helpers + fetch + alerts) → `updateCheckEnabled` in `SettingsAppearance` → `UpdateBannerView` (top of `ContentView`) + "Updates" section in `GeneralSettingsPanel` → "Check for Updates…" in `StatusBarManager` → `UpdateCheckerTests` |
+| Update check (opt-in) | `UpdateChecker` (pure parse/compare helpers + fetch + alerts) → `updateCheckEnabled` in `SettingsAppearance` → `UpdateBannerView` (top of `ContentView`) + "Updates" section in `GeneralSettingsPanel` (status row + last/next-check rows from the observed `lastCheckDate`; a failed fetch never records a check) → "Check for Updates…" in `StatusBarManager` → `UpdateCheckerTests` |
 | Backup / import | `BackupManager`, `LaunchieImporter`, `RestorePreviewPanel`, entry points in `StatusBarManager` |
 
 ## Data flow

@@ -255,12 +255,67 @@ struct GeneralSettingsPanel: View {
                 Button("View Release") { checker.openReleasePage() }
             } else {
                 Image(systemName: "checkmark.circle").foregroundStyle(.secondary)
-                Text(PreferencesStore.shared.loadLastUpdateCheck() == nil
+                Text(checker.lastCheckDate == nil
                      ? String(localized: "Not checked yet")
                      : String(localized: "You're up to date"))
                     .font(.system(size: 13))
                     .foregroundStyle(.secondary)
                 Spacer()
+            }
+        }
+        .padding(SettingsLayoutMetrics.sectionContentPadding)
+        .background(Color(nsColor: .textBackgroundColor))
+        .cornerRadius(SettingsLayoutMetrics.sectionContentCornerRadius)
+    }
+
+    /// When the last check ran and when the next one becomes due, so the refresh timeline is visible
+    /// without waiting for the banner. "Due" is not "runs": checks only happen at launch or when the
+    /// opt-in is switched on, never on a timer, so the time is labelled "Next Check Due" and, once it
+    /// has passed (or when no check has succeeded yet), the row says "At Next Launch" — never a
+    /// past timestamp. The timeline ticks once, just after the due time, so a window left open
+    /// flips exactly then instead of polling and lagging by up to a polling interval.
+    @ViewBuilder
+    private func updateScheduleRow() -> some View {
+        let checker = UpdateChecker.shared
+        let lastCheck = checker.lastCheckDate
+        let now = Date()
+        // +1 s: the flip must land strictly after the due instant, where `isCheckDue` is true even
+        // after floating-point rounding of `lastCheck + interval`.
+        let flipDates = [now] + (UpdateChecker.scheduledCheckDate(lastCheck: lastCheck, now: now)
+            .map { [$0.addingTimeInterval(1)] } ?? [])
+        TimelineView(.explicit(flipDates)) { timeline in
+            VStack(alignment: .leading, spacing: SettingsLayoutMetrics.labelSpacingVertical) {
+                HStack(spacing: 8) {
+                    Text("Last Update Check")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if let lastCheck {
+                        Text(lastCheck, format: .dateTime.year().month(.abbreviated).day().hour().minute())
+                            .font(.system(size: 12))
+                    } else {
+                        Text("Never")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                // One element per row, so VoiceOver reads "Last Update Check, Dec 3, 6:50 PM".
+                .accessibilityElement(children: .combine)
+                HStack(spacing: 8) {
+                    Text("Next Check Due")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if let nextCheck = UpdateChecker.scheduledCheckDate(lastCheck: lastCheck, now: timeline.date) {
+                        Text(nextCheck, format: .dateTime.year().month(.abbreviated).day().hour().minute())
+                            .font(.system(size: 12))
+                    } else {
+                        Text("At Next Launch")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .accessibilityElement(children: .combine)
             }
         }
         .padding(SettingsLayoutMetrics.sectionContentPadding)
@@ -327,6 +382,7 @@ struct GeneralSettingsPanel: View {
 
                 if settings.updateCheckEnabled {
                     updateStatusRow()
+                    updateScheduleRow()
                 }
             }
 

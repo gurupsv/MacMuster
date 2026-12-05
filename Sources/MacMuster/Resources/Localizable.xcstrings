@@ -154,6 +154,18 @@
     "Not checked yet" : {
       "extractionState" : "manual"
     },
+    "Last Update Check" : {
+      "extractionState" : "manual"
+    },
+    "Next Check Due" : {
+      "extractionState" : "manual"
+    },
+    "Never" : {
+      "extractionState" : "manual"
+    },
+    "At Next Launch" : {
+      "extractionState" : "manual"
+    },
     "Startup" : {
       "extractionState" : "manual"
     },
