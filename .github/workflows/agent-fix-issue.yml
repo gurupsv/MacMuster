@@ -2,6 +2,9 @@ name: Agent - fix issue
 
 # Runs the developer -> test-automator -> code-reviewer agent on an issue when a maintainer applies the label
 # `agent:fix` (or manually: Actions -> "Agent - fix issue" -> Run workflow).
+# The agent never assumes a requirement. When the issue leaves one open, the run stops before any code is written, posts its
+# questions as a comment and labels the issue `agent:needs-info`. A person then answers in the issue (edit it or comment) and
+# applies `agent:fix` again: that starts a fresh run which reads the issue, the questions and the answers.
 # One file, identical everywhere: the canonical copy is integrations/github-issues/agent-fix-issue.yml in the agent
 # repository (AGENT_REPO), next to SETUP.md (the setup guide). Each repository that uses it carries a byte-identical copy
 # at .github/workflows/agent-fix-issue.yml. Change the canonical file, copy it over, and `diff` the two to check.
@@ -11,7 +14,7 @@ name: Agent - fix issue
 # Required repository SECRETS   : AGENT_REPO_TOKEN (fine-grained PAT, read-only "Contents" on AGENT_REPO),
 #                                 OPENAI_API_KEY and/or ANTHROPIC_API_KEY
 # Optional variables            : AGENT_DIR (agent folder inside AGENT_REPO, default the root), OPENAI_BASE_URL, AGENT_RUNNER (default macos-latest), AGENT_MAX_TOKENS,
-#                                 AGENT_MAX_MINUTES, AGENT_MAX_TOOL_CALLS, AGENT_LLM_RETRIES,
+#                                 AGENT_MAX_MINUTES, AGENT_MAX_TOOL_CALLS, AGENT_LLM_RETRIES, AGENT_SCOPE_GATE (0 off, 1 advise, 2 = default: stop a run whose estimate says it cannot fit AGENT_MAX_TOKENS),
 #                                 LANGFUSE_BASE_URL (+ secrets LANGFUSE_PUBLIC_KEY / LANGFUSE_SECRET_KEY)
 # Optional secret               : AGENT_PR_TOKEN (PAT or app token; PRs opened with it trigger your normal CI -
 #                                 PRs opened with the default GITHUB_TOKEN do not)
@@ -79,7 +82,7 @@ jobs:
           id=$(jq -n --arg body "$body" '{body: $body}' | gh api --method POST "repos/$ISSUE_REPO/issues/$ISSUE_NUMBER/comments" --input - --jq .id)
           echo "comment_id=$id" >> "$GITHUB_OUTPUT"
           gh api --method POST "repos/$ISSUE_REPO/issues/$ISSUE_NUMBER/labels" -f 'labels[]=agent:working' > /dev/null || true
-          for l in agent%3Adone agent%3Aneeds-attention; do
+          for l in agent%3Adone agent%3Aneeds-attention agent%3Aneeds-info; do
             gh api --method DELETE "repos/$ISSUE_REPO/issues/$ISSUE_NUMBER/labels/$l" > /dev/null 2>&1 || true
           done
 
@@ -134,6 +137,12 @@ jobs:
       - name: Install the agent
         run: pip install -r "$AGENT_HOME/requirements.txt"
 
+      # Optional: gives the agents the code-graph tools (README 10.4). If the install fails the
+      # agents run without them (grep / read_file), so it must never fail the job.
+      - name: Install codegraph
+        continue-on-error: true
+        run: npm install -g @colbymchenry/codegraph@1.6.7
+
       - name: Fetch the issue (the only step that receives a GitHub token)
         env:
           GH_TOKEN: ${{ github.token }}
@@ -147,6 +156,9 @@ jobs:
           swift build --build-tests
 
       - name: Run the agent
+        id: agent
+        # The report and patch must still be uploaded (and the issue updated) when the agent fails, so this step may fail
+        # without stopping the job; the last step below turns the job red afterwards.
         continue-on-error: true
         env:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
@@ -159,7 +171,9 @@ jobs:
           AGENT_MAX_TOKENS: ${{ vars.AGENT_MAX_TOKENS }}
           AGENT_MAX_MINUTES: ${{ vars.AGENT_MAX_MINUTES }}
           AGENT_MAX_TOOL_CALLS: ${{ vars.AGENT_MAX_TOOL_CALLS }}
+          AGENT_SCOPE_GATE: ${{ vars.AGENT_SCOPE_GATE }}
           AGENT_LLM_RETRIES: ${{ vars.AGENT_LLM_RETRIES }}
+          AGENT_LLM_TIMEOUT: ${{ vars.AGENT_LLM_TIMEOUT }}
           AGENT_SHELL_TIMEOUT: "900"
         run: |
           # The keys above are in the Python process's environment. Commands the agent runs do NOT inherit them: the agent's
@@ -172,6 +186,7 @@ jobs:
             --max-tokens "${AGENT_MAX_TOKENS:-4000000}" \
             --max-minutes "${AGENT_MAX_MINUTES:-50}" \
             --max-tool-calls "${AGENT_MAX_TOOL_CALLS:-500}" \
+            --scope-gate "${AGENT_SCOPE_GATE:-2}" \
             --llm-retries "${AGENT_LLM_RETRIES:-5}"
 
       - name: Upload the result (report + patch)
@@ -187,6 +202,15 @@ jobs:
       - name: Clean up the output directory
         if: always()
         run: rm -rf out issue.json
+
+      # Last step: without it a failed agent run shows a green check (continue-on-error above). The publish job still runs
+      # (it only needs `announce` to have succeeded) and reports the failure on the issue.
+      - name: Fail the job when the agent did not finish
+        if: always() && steps.agent.outcome == 'failure'
+        run: |
+          status=$(head -c 100 out/status.txt 2>/dev/null | tr -cd '[:alnum:] _-')
+          echo "::error title=Agent run failed::The agent exited with an error (status: ${status:-none; it stopped before writing a report}). The report and patch were uploaded; see the 'Run the agent' log."
+          exit 1
 
   publish:
     needs: [announce, run-agent]
