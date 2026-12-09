@@ -100,7 +100,8 @@ final class DirectoryWatcher {
     func handleEvents(_ paths: [String]) {
         var shouldRescan = false
         for path in paths where !Self.isDotfileChurn(path) {
-            if let appPath = Self.appBundlePath(containing: path) {
+            if let appPath = Self.appBundlePath(containing: path),
+               Self.affectsAppIcon(path, inBundle: appPath) {
                 onAppBundleChange(appPath)
             }
             if !Self.isInsideAppBundle(path) {
@@ -117,6 +118,29 @@ final class DirectoryWatcher {
         let components = (path as NSString).pathComponents
         guard let index = components.lastIndex(where: { $0.hasSuffix(".app") }) else { return nil }
         return NSString.path(withComponents: Array(components[...index]))
+    }
+
+    /// True when a change at `path` inside `bundlePath` could alter the app's icon: the bundle
+    /// itself (replaced or touched by an updater), `Contents` (where `Info.plist` lives, and the
+    /// directory FSEvents reports for it), `Contents/Info.plist`, `Contents/Resources`, or an
+    /// `.icns`/`.car` file there. Everything else — `MacOS`, `Frameworks`, `_CodeSignature`,
+    /// caches an app writes into itself — is ordinary churn that must not cost a re-decode.
+    ///
+    /// A bundle-root event still also requests a full rescan (see `handleEvents`): that is what
+    /// refreshes version metadata and the recently-updated badge, which an icon refresh does not.
+    static func affectsAppIcon(_ path: String, inBundle bundlePath: String) -> Bool {
+        let bundleDepth = (bundlePath as NSString).pathComponents.filter { $0 != "/" }.count
+        let relative = Array((path as NSString).pathComponents.filter { $0 != "/" }.dropFirst(bundleDepth))
+        switch relative.count {
+        case 0: return true
+        case 1: return relative[0] == "Contents"
+        case 2: return relative[0] == "Contents" && (relative[1] == "Info.plist" || relative[1] == "Resources")
+        case 3:
+            guard relative[0] == "Contents", relative[1] == "Resources" else { return false }
+            let ext = (relative[2] as NSString).pathExtension.lowercased()
+            return ext == "icns" || ext == "car"
+        default: return false
+        }
     }
 
     /// Fully resolves a path, following symlinks in every component.

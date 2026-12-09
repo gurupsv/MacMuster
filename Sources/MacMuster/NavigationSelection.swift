@@ -136,7 +136,7 @@ class NavigationSelection {
             return true
         }
         // Keyboard launch bypasses AppModel.launchAndDismiss, so refresh this path explicitly.
-        Task { await library.refreshIcon(for: app.path) }
+        Task { await library.refreshIconIfStale(for: app.path) }
         // Record the launch, so history stays correct whichever path started the app.
         // This passed `appModel: nil`, which skips recording entirely. It is unreachable today —
         // the one production caller guards on `app.isFolder` and the folder branch above returns

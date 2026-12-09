@@ -324,7 +324,8 @@ class AppModel {
     /// a constant, independent of which app was clicked.
     func launchAndDismiss(_ app: Application) {
         launchingAppPath = app.path
-        Task { await library.refreshIcon(for: app.path) }
+        // Staleness-gated, so nearly free for an unchanged bundle (the keyboard route does the same).
+        Task { await library.refreshIconIfStale(for: app.path) }
 
         let feedbackDuration: UInt64 = shouldReduceMotion ? 0 : LaunchMetrics.dismissFeedbackNanoseconds
         let dismissTask = Task { @MainActor in

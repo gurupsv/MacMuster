@@ -124,7 +124,7 @@ final class RefreshCachedIconsTests: XCTestCase {
             IconCacheManager.shared.cachedIcon(for: unrelatedApp.path, appearance: .light)
         )
 
-        await library.refreshIcon(for: targetApp.resolvedPath)
+        await library.forceRefreshIcons(for: [targetApp.resolvedPath])
 
         let refreshedTargetIcon = try XCTUnwrap(
             library.displayOrder.first(where: { $0.path == targetApp.path })?.icon,

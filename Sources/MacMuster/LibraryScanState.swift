@@ -151,6 +151,12 @@ class LibraryScanState {
     private var pendingRescanTask: Task<Void, Never>?
     private var pendingIconRefreshTask: Task<Void, Never>?
     private var pendingIconRefreshPaths: Set<String> = []
+    /// Quiet period before bundle-change icon refreshes run. Instance-level so tests can shorten
+    /// it; production always uses the install-settle delay.
+    @ObservationIgnored var iconRefreshSettleNanoseconds: UInt64 = ScanMetrics.installSettleNanoseconds
+    /// Test seam: called with the app paths each time an icon refresh actually starts, and why.
+    /// Lets tests prove the launch routes and the debounce are wired without launching real apps.
+    @ObservationIgnored var iconRefreshObserver: (@MainActor (Set<String>, IconRefreshSource) -> Void)?
     weak var settings: SettingsAppearance?
     weak var navigation: NavigationSelection?
 
@@ -356,38 +362,70 @@ class LibraryScanState {
         }
     }
 
-    /// Coalesces writes inside an app bundle and refreshes only icons for bundles that changed.
-    private func scheduleIconRefresh(for appPath: String) {
+    /// Why an icon refresh ran. Bundle changes always re-decode; launches only when stale.
+    enum IconRefreshSource: Sendable { case launch, bundleChange }
+
+    /// Coalesces icon-relevant writes inside an app bundle into one forced refresh of just the
+    /// affected apps. The sliding window means a burst (an updater rewriting many files) costs a
+    /// single decode per app, and `DirectoryWatcher.affectsAppIcon` has already dropped writes
+    /// that cannot change an icon.
+    func scheduleIconRefresh(for appPath: String) {
         pendingIconRefreshPaths.insert(appPath)
         pendingIconRefreshTask?.cancel()
         pendingIconRefreshTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: ScanMetrics.installSettleNanoseconds)
+            guard let settle = self?.iconRefreshSettleNanoseconds else { return }
+            try? await Task.sleep(nanoseconds: settle)
             guard let self, !Task.isCancelled else { return }
             let paths = pendingIconRefreshPaths
             pendingIconRefreshPaths.removeAll()
             pendingIconRefreshTask = nil
-            await refreshIcons(for: paths)
+            await forceRefreshIcons(for: paths)
         }
     }
 
-    /// Re-decodes one app's icon when it is selected for launch.
-    func refreshIcon(for appPath: String) async {
-        await refreshIcons(for: [appPath])
-    }
-
-    private func refreshIcons(for paths: Set<String>) async {
-        let apps = displayOrder.filter {
-            (paths.contains($0.path) || paths.contains($0.resolvedPath)) && !$0.isFolder
-        }
+    /// Launch-time refresh: re-decodes the app's icon only if the cache says it is stale.
+    ///
+    /// Every launch calls this, so it must be nearly free when nothing changed. The staleness
+    /// check (`isCachedIconFresh`: one `stat` plus a memory/disk cache hit) runs off the main
+    /// actor and returns early for an unchanged bundle — an unconditional forced decode here
+    /// defeated the cache on every click.
+    func refreshIconIfStale(for appPath: String) async {
+        let apps = catalogApps(matching: [appPath])
         guard !apps.isEmpty else { return }
-        let appPaths = apps.map(\.path)
-        await Task.detached(priority: .utility) {
-            for appPath in appPaths {
-                IconCacheManager.shared.invalidateIcon(for: appPath)
-            }
+        iconRefreshObserver?([appPath], .launch)
+        let appearance = IconAppearance.current
+        let staleApps: [Application] = await Task.detached(priority: .utility) {
+            apps.filter { !IconCacheManager.shared.isCachedIconFresh(for: $0.path, appearance: appearance) }
         }.value
-        let refreshedIcons = await IconService.shared.loadMissingIcons(for: apps, force: true)
+        guard !staleApps.isEmpty else { return }
+        let refreshedIcons = await IconService.shared.loadMissingIcons(for: staleApps, force: true)
         if !refreshedIcons.isEmpty { applyLoadedIcons(refreshedIcons) }
+    }
+
+    /// Unconditional refresh for bundles the watcher saw change. The bundle root's mtime does not
+    /// move when a nested file (the `.icns`) is rewritten, so the mtime check cannot be trusted
+    /// here — the cache entry is dropped first. Bundles that no longer exist are skipped so a
+    /// delete racing the settle delay cannot replace a real icon with a generic one.
+    func forceRefreshIcons(for paths: Set<String>) async {
+        let apps = catalogApps(matching: paths)
+        guard !apps.isEmpty else { return }
+        iconRefreshObserver?(paths, .bundleChange)
+        let existingApps: [Application] = await Task.detached(priority: .utility) {
+            let existing = apps.filter {
+                IconCacheManager.shared.currentBundleModificationTime(for: $0.path) != nil
+            }
+            for app in existing { IconCacheManager.shared.invalidateIcon(for: app.path) }
+            return existing
+        }.value
+        guard !existingApps.isEmpty else { return }
+        let refreshedIcons = await IconService.shared.loadMissingIcons(for: existingApps, force: true)
+        if !refreshedIcons.isEmpty { applyLoadedIcons(refreshedIcons) }
+    }
+
+    /// Catalog apps whose scanned or resolved path is in `paths`. FSEvents reports real paths, a
+    /// scanned app may keep a symlinked spelling, so both are matched.
+    private func catalogApps(matching paths: Set<String>) -> [Application] {
+        displayOrder.filter { !$0.isFolder && (paths.contains($0.path) || paths.contains($0.resolvedPath)) }
     }
 
     func cleanupTimerAndObservers() {

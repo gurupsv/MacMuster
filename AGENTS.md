@@ -205,6 +205,7 @@ Full conventions are in [`docs/AGENTS-tests.md`](docs/AGENTS-tests.md). The esse
 - XCTest only, no mocks; extract pure units and test those.
 - A test run resets `UserDefaults.standard` keys and wipes the real icon cache. That overwrites the settings of an installed MacMuster on the same Mac. Warn the user before running tests on a machine whose installed copy they care about.
 - A skipped test is not a pass; report it.
+- Tests must never need a human click: no `NSAlert`, open/save panel, or LaunchServices "File Not Found" popup. A fake `.app` that exists on disk and is then launched is the classic trap; see the anti-pattern in [`docs/AGENTS-tests.md`](docs/AGENTS-tests.md).
 - After rebasing or merging `master`, rerun the full `swift test`. CI (`swift.yml`) runs it on `macos-latest`.
 
 ## Security & privacy contract (do not regress)

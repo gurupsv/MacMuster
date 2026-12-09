@@ -441,6 +441,12 @@ nonisolated final class IconCacheManager: @unchecked Sendable {
         return digest.hexString
     }
 
+    /// True when a cached icon exists for this appearance and still matches the bundle's current
+    /// mtime. Reuses `cachedIcon`'s validation, so a stale entry is also dropped as a side effect.
+    func isCachedIconFresh(for appPath: String, appearance: IconAppearance) -> Bool {
+        cachedIcon(for: appPath, appearance: appearance) != nil
+    }
+
     /// Invalidates both appearance variants before re-reading an app icon after a bundle update.
     /// Callers doing this from the main actor must move the cache I/O to a background task.
     func invalidateIcon(for appPath: String) {
