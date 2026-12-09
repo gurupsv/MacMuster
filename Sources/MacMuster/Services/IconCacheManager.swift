@@ -441,6 +441,12 @@ nonisolated final class IconCacheManager: @unchecked Sendable {
         return digest.hexString
     }
 
+    /// Invalidates both appearance variants before re-reading an app icon after a bundle update.
+    /// Callers doing this from the main actor must move the cache I/O to a background task.
+    func invalidateIcon(for appPath: String) {
+        deleteCacheAllAppearances(for: appPath)
+    }
+
     /// Deletes every cached appearance variant for an app — used when the app itself is gone.
     private func deleteCacheAllAppearances(for appPath: String) {
         for appearance in IconAppearance.allCases {

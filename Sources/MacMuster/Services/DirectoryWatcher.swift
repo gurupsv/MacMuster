@@ -19,9 +19,11 @@ final class DirectoryWatcher {
     private var stream: FSEventStreamRef?
     private let queue = DispatchQueue(label: "com.macmuster.directory-watcher", qos: .utility)
     private let onChange: () -> Void
+    private let onAppBundleChange: (String) -> Void
 
-    init(onChange: @escaping () -> Void) {
+    init(onChange: @escaping () -> Void, onAppBundleChange: @escaping (String) -> Void = { _ in }) {
         self.onChange = onChange
+        self.onAppBundleChange = onAppBundleChange
     }
 
     deinit {
@@ -94,9 +96,27 @@ final class DirectoryWatcher {
         queue.sync {}
     }
 
-    private func handleEvents(_ paths: [String]) {
-        guard paths.contains(where: { !Self.isInsideAppBundle($0) && !Self.isDotfileChurn($0) }) else { return }
-        onChange()
+    // Internal for deterministic event-routing tests that do not depend on FSEvents timing.
+    func handleEvents(_ paths: [String]) {
+        var shouldRescan = false
+        for path in paths where !Self.isDotfileChurn(path) {
+            if let appPath = Self.appBundlePath(containing: path) {
+                onAppBundleChange(appPath)
+            }
+            if !Self.isInsideAppBundle(path) {
+                shouldRescan = true
+            }
+        }
+        if shouldRescan { onChange() }
+    }
+
+    /// Returns the innermost app bundle containing this event, including when the event is the
+    /// bundle directory itself. Bundle-internal events refresh that app's icon without rescanning
+    /// every scan directory.
+    static func appBundlePath(containing path: String) -> String? {
+        let components = (path as NSString).pathComponents
+        guard let index = components.lastIndex(where: { $0.hasSuffix(".app") }) else { return nil }
+        return NSString.path(withComponents: Array(components[...index]))
     }
 
     /// Fully resolves a path, following symlinks in every component.

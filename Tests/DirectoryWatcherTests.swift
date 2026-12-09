@@ -62,6 +62,60 @@ final class DirectoryWatcherTests: XCTestCase {
         XCTAssertFalse(DirectoryWatcher.isDotfileChurn("/Applications/SomeVendor/Foo.app"))
     }
 
+    /// Regression: changes under a bundle must identify that bundle for an icon-only refresh.
+    func testAppBundlePathFindsInnermostBundleForBundleEvents() {
+        XCTAssertEqual(
+            DirectoryWatcher.appBundlePath(containing: "/Applications/Foo.app/Contents/Resources/icon.icns"),
+            "/Applications/Foo.app"
+        )
+        XCTAssertEqual(
+            DirectoryWatcher.appBundlePath(containing: "/Applications/Xcode.app/Contents/Applications/Simulator.app/"),
+            "/Applications/Xcode.app/Contents/Applications/Simulator.app",
+            "For nested app bundles, refresh the innermost affected app"
+        )
+        XCTAssertNil(DirectoryWatcher.appBundlePath(containing: "/Applications/Utilities/"))
+    }
+
+    /// Regression: bundle-internal updates refresh only their affected app, not the whole library.
+    func testBundleInternalEventsRouteToTargetWithoutFullRescan() {
+        var refreshedBundles: [String] = []
+        var fullRescanCount = 0
+        let watcher = DirectoryWatcher(
+            onChange: { fullRescanCount += 1 },
+            onAppBundleChange: { refreshedBundles.append($0) }
+        )
+
+        watcher.handleEvents([
+            "/Applications/Foo.app/Contents/Resources/icon.icns",
+            "/Applications/Foo.app/Contents/Info.plist"
+        ])
+
+        XCTAssertEqual(refreshedBundles, ["/Applications/Foo.app", "/Applications/Foo.app"],
+            "Each non-dotfile bundle event should identify its containing app")
+        XCTAssertEqual(fullRescanCount, 0,
+            "Changes inside an installed bundle must not trigger a full library rescan")
+    }
+
+    func testHandleEventsRoutesBundleChangesAndRequestsOnlyOneRescanForOutsideChanges() {
+        var refreshedBundles: [String] = []
+        var fullRescanCount = 0
+        let watcher = DirectoryWatcher(
+            onChange: { fullRescanCount += 1 },
+            onAppBundleChange: { refreshedBundles.append($0) }
+        )
+
+        watcher.handleEvents([
+            "/Applications/Foo.app/Contents/Resources/icon.icns",
+            "/Applications/.DS_Store",
+            "/Applications/New.app/"
+        ])
+
+        XCTAssertEqual(refreshedBundles, ["/Applications/Foo.app", "/Applications/New.app"],
+            "Bundle paths are reported, while dotfile churn is ignored")
+        XCTAssertEqual(fullRescanCount, 1,
+            "An install outside a bundle should cause one full rescan for the event batch")
+    }
+
     /// A dotfile nested *inside* an unrelated directory (not the changed item's own name) must
     /// still be judged on its own last component, not tripped up by an ancestor.
     func testDotfileChurnOnlyLooksAtTheChangedItemsOwnName() {
@@ -82,8 +136,18 @@ final class DirectoryWatcherTests: XCTestCase {
     func testWatcherFiresWhenAnotherProcessInstallsAnAppBundle() throws {
         let fired = expectation(description: "watcher reported a change")
         fired.assertForOverFulfill = false
+        let bundleChanged = expectation(description: "watcher identified the affected app bundle")
+        let canonicalRoot = DirectoryWatcher.canonicalPath(tempDir.path) ?? tempDir.path
+        let expectedAppPath = URL(fileURLWithPath: canonicalRoot)
+            .appendingPathComponent("Newly Installed.app").path
 
-        let watcher = DirectoryWatcher { fired.fulfill() }
+        let watcher = DirectoryWatcher(
+            onChange: { fired.fulfill() },
+            onAppBundleChange: { appPath in
+                XCTAssertEqual(appPath, expectedAppPath)
+                bundleChanged.fulfill()
+            }
+        )
         watcher.start(paths: [tempDir.path])
         defer { watcher.stop() }
 
@@ -96,7 +160,7 @@ final class DirectoryWatcherTests: XCTestCase {
         try mkdir.run()
         mkdir.waitUntilExit()
 
-        wait(for: [fired], timeout: 10)
+        wait(for: [fired, bundleChanged], timeout: 10)
     }
 
     /// The watcher must survive being pointed at a symlinked root. FSEvents matches on real

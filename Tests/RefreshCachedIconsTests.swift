@@ -73,6 +73,72 @@ final class RefreshCachedIconsTests: XCTestCase {
         XCTAssertFalse(library.displayOrder.isEmpty, "Display order should still be valid after refresh")
     }
 
+    /// Regression: FSEvents supplies the resolved bundle path, while a scanned app may retain a
+    /// symlinked spelling. Refresh that app's icon without evicting another app's cache entry.
+    func testRefreshIconMatchesResolvedPathAndLeavesOtherAppsCached() async throws {
+        let calculatorPath = "/System/Applications/Calculator.app"
+        let terminalPath = "/System/Applications/Utilities/Terminal.app"
+        guard FileManager.default.fileExists(atPath: calculatorPath),
+              FileManager.default.fileExists(atPath: terminalPath) else {
+            throw XCTSkip("Calculator.app and Terminal.app are required for this path-resolution test")
+        }
+
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("RefreshResolvedIcon-\(UUID().uuidString)", isDirectory: true)
+        let realParent = root.appendingPathComponent("real", isDirectory: true)
+        let symlinkedParent = root.appendingPathComponent("linked", isDirectory: true)
+        try FileManager.default.createDirectory(at: realParent, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createSymbolicLink(
+            at: realParent.appendingPathComponent("Calculator.app"),
+            withDestinationURL: URL(fileURLWithPath: calculatorPath)
+        )
+        try FileManager.default.createSymbolicLink(at: symlinkedParent, withDestinationURL: realParent)
+
+        let symlinkedAppPath = symlinkedParent.appendingPathComponent("Calculator.app").path
+        let targetApp = Application(
+            id: symlinkedAppPath, name: "Calculator", path: symlinkedAppPath,
+            icon: nil, installationDate: Date(), isFolder: false, containedApps: nil
+        )
+        let unrelatedApp = Application(
+            id: terminalPath, name: "Terminal", path: terminalPath,
+            icon: nil, installationDate: Date(), isFolder: false, containedApps: nil
+        )
+        XCTAssertNotEqual(targetApp.path, targetApp.resolvedPath,
+            "The fixture must preserve the symlinked scan spelling and its canonical target")
+        library.setApplications([targetApp, unrelatedApp])
+
+        let staleTargetIcon = NSImage(size: NSSize(width: 24, height: 24), flipped: false) { rect in
+            NSColor.magenta.setFill()
+            rect.fill()
+            return true
+        }
+        let unrelatedIcon = NSImage(size: NSSize(width: 24, height: 24), flipped: false) { rect in
+            NSColor.green.setFill()
+            rect.fill()
+            return true
+        }
+        IconCacheManager.shared.cacheIcon(staleTargetIcon, for: targetApp.path, appearance: .light)
+        IconCacheManager.shared.cacheIcon(unrelatedIcon, for: unrelatedApp.path, appearance: .light)
+        let cachedUnrelatedBefore = try XCTUnwrap(
+            IconCacheManager.shared.cachedIcon(for: unrelatedApp.path, appearance: .light)
+        )
+
+        await library.refreshIcon(for: targetApp.resolvedPath)
+
+        let refreshedTargetIcon = try XCTUnwrap(
+            library.displayOrder.first(where: { $0.path == targetApp.path })?.icon,
+            "A canonical watcher path should refresh the app found through its symlinked parent"
+        )
+        XCTAssertFalse(refreshedTargetIcon === staleTargetIcon,
+            "The stale in-memory image should be replaced by a newly loaded icon")
+        let cachedUnrelatedAfter = try XCTUnwrap(
+            IconCacheManager.shared.cachedIcon(for: unrelatedApp.path, appearance: .light)
+        )
+        XCTAssertTrue(cachedUnrelatedAfter === cachedUnrelatedBefore,
+            "Refreshing one app must leave unrelated cached icons untouched")
+    }
+
     func testRefreshCachedIconsUsesForceFlag() async throws {
         // This test verifies that refreshCachedIcons passes force: true to loadMissingIcons,
         // which means it re-decodes icons even when they're already loaded.

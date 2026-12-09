@@ -149,6 +149,8 @@ class LibraryScanState {
     private var cacheRefreshTimer: Timer?
     private var directoryWatcher: DirectoryWatcher?
     private var pendingRescanTask: Task<Void, Never>?
+    private var pendingIconRefreshTask: Task<Void, Never>?
+    private var pendingIconRefreshPaths: Set<String> = []
     weak var settings: SettingsAppearance?
     weak var navigation: NavigationSelection?
 
@@ -313,9 +315,14 @@ class LibraryScanState {
     /// backstop for anything the watcher misses (a stream dropped across sleep, a directory that
     /// did not exist when the watcher started).
     private func startWatchingScanDirectories() {
-        let watcher = directoryWatcher ?? DirectoryWatcher { [weak self] in
-            Task { @MainActor in self?.scheduleFileSystemRescan() }
-        }
+        let watcher = directoryWatcher ?? DirectoryWatcher(
+            onChange: { [weak self] in
+                Task { @MainActor in self?.scheduleFileSystemRescan() }
+            },
+            onAppBundleChange: { [weak self] appPath in
+                Task { @MainActor in self?.scheduleIconRefresh(for: appPath) }
+            }
+        )
         directoryWatcher = watcher
         watcher.start(paths: allScanDirectories)
     }
@@ -349,6 +356,40 @@ class LibraryScanState {
         }
     }
 
+    /// Coalesces writes inside an app bundle and refreshes only icons for bundles that changed.
+    private func scheduleIconRefresh(for appPath: String) {
+        pendingIconRefreshPaths.insert(appPath)
+        pendingIconRefreshTask?.cancel()
+        pendingIconRefreshTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: ScanMetrics.installSettleNanoseconds)
+            guard let self, !Task.isCancelled else { return }
+            let paths = pendingIconRefreshPaths
+            pendingIconRefreshPaths.removeAll()
+            pendingIconRefreshTask = nil
+            await refreshIcons(for: paths)
+        }
+    }
+
+    /// Re-decodes one app's icon when it is selected for launch.
+    func refreshIcon(for appPath: String) async {
+        await refreshIcons(for: [appPath])
+    }
+
+    private func refreshIcons(for paths: Set<String>) async {
+        let apps = displayOrder.filter {
+            (paths.contains($0.path) || paths.contains($0.resolvedPath)) && !$0.isFolder
+        }
+        guard !apps.isEmpty else { return }
+        let appPaths = apps.map(\.path)
+        await Task.detached(priority: .utility) {
+            for appPath in appPaths {
+                IconCacheManager.shared.invalidateIcon(for: appPath)
+            }
+        }.value
+        let refreshedIcons = await IconService.shared.loadMissingIcons(for: apps, force: true)
+        if !refreshedIcons.isEmpty { applyLoadedIcons(refreshedIcons) }
+    }
+
     func cleanupTimerAndObservers() {
         refreshTimer?.invalidate()
         refreshTimer = nil
@@ -356,6 +397,9 @@ class LibraryScanState {
         cacheRefreshTimer = nil
         pendingRescanTask?.cancel()
         pendingRescanTask = nil
+        pendingIconRefreshTask?.cancel()
+        pendingIconRefreshTask = nil
+        pendingIconRefreshPaths.removeAll()
         directoryWatcher?.stop()
         directoryWatcher = nil
         // Flush any pending badge state so a quit right after a detected update doesn't lose it.

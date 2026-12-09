@@ -324,6 +324,7 @@ class AppModel {
     /// a constant, independent of which app was clicked.
     func launchAndDismiss(_ app: Application) {
         launchingAppPath = app.path
+        Task { await library.refreshIcon(for: app.path) }
 
         let feedbackDuration: UInt64 = shouldReduceMotion ? 0 : LaunchMetrics.dismissFeedbackNanoseconds
         let dismissTask = Task { @MainActor in

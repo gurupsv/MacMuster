@@ -254,4 +254,37 @@ final class IconCacheManagerTests: XCTestCase {
         XCTAssertEqual(digest.hexString, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
         XCTAssertEqual([UInt8]([0x00, 0x0f, 0xa0, 0xff]).hexString, "000fa0ff")
     }
+
+    func testInvalidateIconRemovesBothAppearancesWithoutEvictingOtherApps() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("InvalidateIconTests-\(UUID().uuidString)", isDirectory: true)
+        let target = root.appendingPathComponent("Target.app", isDirectory: true).path
+        let unrelated = root.appendingPathComponent("Unrelated.app", isDirectory: true).path
+        try FileManager.default.createDirectory(atPath: target, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(atPath: unrelated, withIntermediateDirectories: true)
+        defer {
+            IconCacheManager.shared.invalidateIcon(for: target)
+            IconCacheManager.shared.invalidateIcon(for: unrelated)
+            try? FileManager.default.removeItem(at: root)
+        }
+
+        let icon = NSImage(size: NSSize(width: 24, height: 24), flipped: false) { rect in
+            NSColor.cyan.setFill()
+            rect.fill()
+            return true
+        }
+        for appearance in IconAppearance.allCases {
+            IconCacheManager.shared.cacheIcon(icon, for: target, appearance: appearance)
+            IconCacheManager.shared.cacheIcon(icon, for: unrelated, appearance: appearance)
+        }
+
+        IconCacheManager.shared.invalidateIcon(for: target)
+
+        for appearance in IconAppearance.allCases {
+            XCTAssertNil(IconCacheManager.shared.cachedIcon(for: target, appearance: appearance),
+                "A bundle update invalidates the target app's \(appearance) variant")
+            XCTAssertNotNil(IconCacheManager.shared.cachedIcon(for: unrelated, appearance: appearance),
+                "Refreshing one app must leave other apps' \(appearance) variants cached")
+        }
+    }
 }
