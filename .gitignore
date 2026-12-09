@@ -126,6 +126,8 @@ fastlane/
 .venvstudio_env
 opencode.json
 .opencode/
+.claude/
+.codegraph/
 
 # Node modules (if using any Node.js tools)
 node_modules/
