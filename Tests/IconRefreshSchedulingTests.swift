@@ -8,8 +8,16 @@ final class IconRefreshSchedulingTests: XCTestCase {
 
     private var library: LibraryScanState!
     private var root: URL!
+    private var openedURLs: [URL] = []
 
     override func setUp() async throws {
+        // Every launch in this suite goes through a stub: a real-but-bogus bundle handed to
+        // LaunchServices raises a "File Not Found" alert that needs a human click.
+        openedURLs = []
+        ApplicationService.shared.opener = { [weak self] url, completion in
+            self?.openedURLs.append(url)
+            completion(nil, nil)
+        }
         clearAllUserDefaultsState()
         IconCacheManager.shared.clearAll()
         library = LibraryScanState()
@@ -19,6 +27,7 @@ final class IconRefreshSchedulingTests: XCTestCase {
     }
 
     override func tearDown() async throws {
+        ApplicationService.shared.opener = ApplicationService.defaultOpener
         library.cleanupTimerAndObservers()
         library = nil
         try? FileManager.default.removeItem(at: root)
@@ -72,19 +81,11 @@ final class IconRefreshSchedulingTests: XCTestCase {
             "The re-decode re-stamps the cache for the current bundle")
     }
 
-    // MARK: - Launch wiring
-    //
-    // Only the keyboard route is covered. `AppModel.launchAndDismiss` (click) makes the same
-    // one-line call, but a test cannot reach it: a launch of a fake bundle fails and puts up a
-    // modal `NSAlert`, and AGENTS.md forbids adding members to `AppModel` to work around that.
+    // MARK: - Launch wiring (both routes)
 
     func testKeyboardLaunchRequestsAnIconRefresh() async throws {
         let app = try makeBundle("Keyboard")
         library.setApplications([app])
-        // The bundle must NOT exist when launched: `ApplicationService` skips LaunchServices for a
-        // missing path, whereas a real-but-bogus bundle makes the system show a "can't be opened"
-        // alert that blocks the test run until someone clicks OK.
-        try FileManager.default.removeItem(atPath: app.path)
         let navigation = NavigationSelection()
         navigation.library = library
         let requested = expectation(description: "launch icon refresh requested")
@@ -96,6 +97,25 @@ final class IconRefreshSchedulingTests: XCTestCase {
         XCTAssertTrue(navigation.launchSelectedApp())
 
         await fulfillment(of: [requested], timeout: 5)
+        XCTAssertEqual(openedURLs.map(\.path), [app.path], "The launch reached the stubbed opener, not LaunchServices")
+    }
+
+    func testClickLaunchRequestsAnIconRefresh() async throws {
+        let app = try makeBundle("Click")
+        let appModel = AppModel()
+        appModel.library.setApplications([app])
+        defer { appModel.library.cleanupTimerAndObservers() }
+        let requested = expectation(description: "launch icon refresh requested")
+        appModel.library.iconRefreshObserver = { paths, source in
+            if paths == [app.path], source == .launch { requested.fulfill() }
+        }
+
+        appModel.launchAndDismiss(app)
+
+        await fulfillment(of: [requested], timeout: 5)
+        XCTAssertEqual(openedURLs.map(\.path), [app.path])
+        // Let the dismissal timer finish inside this test rather than after teardown.
+        try await Task.sleep(nanoseconds: LaunchMetrics.dismissFeedbackNanoseconds + 100_000_000)
     }
 
     // MARK: - Bundle-change debounce

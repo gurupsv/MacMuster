@@ -181,4 +181,68 @@ final class ApplicationServiceTests: XCTestCase {
         XCTAssertTrue(completed)
         XCTAssertFalse(success)
     }
+
+    // MARK: - Opener seam (no LaunchServices)
+
+    /// A real directory that passes the `fileExists` guard but is not a launchable app. Handed to
+    /// LaunchServices it raises a "File Not Found" alert, so these tests stub the opener.
+    private func makeEmptyBundle() throws -> URL {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("OpenerSeam-\(UUID().uuidString).app", isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+
+    func testStubbedOpenerReceivesTheURLAndSuccessIsReported() async throws {
+        let bundle = try makeEmptyBundle()
+        defer { try? FileManager.default.removeItem(at: bundle) }
+        var opened: [URL] = []
+        ApplicationService.shared.opener = { url, completion in
+            opened.append(url)
+            completion(nil, nil)
+        }
+        defer { ApplicationService.shared.opener = ApplicationService.defaultOpener }
+
+        var result: Bool?
+        ApplicationService.shared.launchApplication(at: bundle.path) { result = $0 }
+        try await waitUntil { result != nil }
+
+        XCTAssertEqual(opened.map(\.path), [bundle.path])
+        XCTAssertEqual(result, true)
+    }
+
+    func testStubbedOpenerErrorIsReportedAsFailureAndNotRecorded() async throws {
+        let bundle = try makeEmptyBundle()
+        defer { try? FileManager.default.removeItem(at: bundle) }
+        ApplicationService.shared.opener = { _, completion in
+            completion(nil, CocoaError(.fileNoSuchFile))
+        }
+        defer { ApplicationService.shared.opener = ApplicationService.defaultOpener }
+        let appModel = AppModel()
+
+        var result: Bool?
+        ApplicationService.shared.launchApplication(at: bundle.path, appModel: appModel) { result = $0 }
+        try await waitUntil { result != nil }
+
+        XCTAssertEqual(result, false)
+        XCTAssertFalse(appModel.isRecentApp(bundle.path), "A failed launch must not enter launch history")
+    }
+
+    func testMissingPathNeverReachesTheOpener() async throws {
+        var openerCalls = 0
+        ApplicationService.shared.opener = { _, completion in
+            openerCalls += 1
+            completion(nil, nil)
+        }
+        defer { ApplicationService.shared.opener = ApplicationService.defaultOpener }
+
+        var result: Bool?
+        ApplicationService.shared.launchApplication(at: "/Applications/DoesNotExist-\(UUID().uuidString).app") {
+            result = $0
+        }
+        try await waitUntil { result != nil }
+
+        XCTAssertEqual(result, false)
+        XCTAssertEqual(openerCalls, 0, "The fileExists guard must short-circuit before LaunchServices")
+    }
 }

@@ -6,6 +6,21 @@ class ApplicationService {
 
     private init() {}
 
+    /// Hands a bundle URL to LaunchServices and reports the result.
+    typealias Opener = @MainActor (URL, @escaping @Sendable (NSRunningApplication?, Error?) -> Void) -> Void
+
+    /// Production behaviour: `NSWorkspace.openApplication`, which really launches the app.
+    static let defaultOpener: Opener = { url, completion in
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = true
+        NSWorkspace.shared.openApplication(at: url, configuration: configuration, completionHandler: completion)
+    }
+
+    /// Replaceable by tests only. A path that merely *exists* (even an empty `Foo.app` folder)
+    /// reaches LaunchServices and raises a "File Not Found" alert a human must dismiss, so a test
+    /// that needs to get past the `fileExists` guard stubs this instead of launching anything.
+    var opener: Opener = ApplicationService.defaultOpener
+
     /// Launches an application asynchronously via NSWorkspace.openApplication.
     ///
     /// This is the non-blocking variant: the synchronous `NSWorkspace.open(_:)` blocked the
@@ -29,11 +44,7 @@ class ApplicationService {
             return
         }
 
-        let configuration = NSWorkspace.OpenConfiguration()
-        configuration.activates = true
-
-        NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: path),
-                                           configuration: configuration) { runningApp, error in
+        opener(URL(fileURLWithPath: path)) { runningApp, error in
             Task { @MainActor in
                 // Un-minimize if the app was running but hidden (see F-11)
                 if let runningApp, runningApp.isHidden {
