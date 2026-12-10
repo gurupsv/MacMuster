@@ -706,6 +706,17 @@ class LibraryScanState {
 
     func recordAppLaunch(at path: String) {
         RecentAppsTracker.shared.recordAppLaunch(at: path)
+        // Launching an app acknowledges its "recently updated" badge: the badge means "this
+        // bundle changed since you last opened it". Both launch routes (click and keyboard) reach
+        // here through `AppModel.recordAppLaunch`. Re-assigning the set rather than mutating it in
+        // place is what makes the cell's `IconSlot` flag (via `didSet` → `syncBadge`) and the
+        // display cache follow; a folder tile's synthetic path is never in the set, so this is a
+        // no-op for folders.
+        RecentlyUpdatedTracker.shared.clearRecentlyUpdated(at: path)
+        let updated = Set(RecentlyUpdatedTracker.shared.recentlyUpdated.keys)
+        if updated != recentlyUpdatedPaths {
+            recentlyUpdatedPaths = updated
+        }
         updateRecentApps()
         dataVersion += 1
         updateFilteredApps()

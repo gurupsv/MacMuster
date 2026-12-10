@@ -112,7 +112,7 @@ Small corner badges on each icon tell you an app's state at a glance, without op
 
 </div>
 
-- **✨ Sparkles** (top-left) — the app's bundle changed within the last 14 days
+- **✨ Sparkles** (top-left) — the app's bundle changed since you last launched it (cleared the next time you open the app; retired after 7 days regardless)
 - **🟢 Green dot** (bottom-left) — the app is currently running
 - **⚠️ Warning triangle** (bottom-right, not shown above) — the app is installed outside `/Applications`/`/System/Applications` (see Provenance Badge)
 

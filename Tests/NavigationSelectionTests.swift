@@ -11,6 +11,8 @@ final class NavigationSelectionTests: XCTestCase {
 
     override func setUp() async throws {
         clearAllUserDefaultsState()
+        RecentlyUpdatedTracker.shared.clearAll()
+        RecentlyUpdatedTracker.shared.persist()
         library = LibraryScanState()
         settings = SettingsAppearance()
         navigation = NavigationSelection()
@@ -26,6 +28,8 @@ final class NavigationSelectionTests: XCTestCase {
         library = nil
         settings = nil
         navigation = nil
+        RecentlyUpdatedTracker.shared.clearAll()
+        RecentlyUpdatedTracker.shared.persist()
     }
 
     // MARK: - Navigation with Empty Apps
@@ -211,6 +215,56 @@ final class NavigationSelectionTests: XCTestCase {
 
         XCTAssertTrue(result,
             "launchSelectedApp should return true for valid selection")
+    }
+
+    func testLaunchSelectedAppClearsTheRecentlyUpdatedBadge() async throws {
+        // Pins issue #15 for the keyboard route: Enter → launchSelectedApp must retire the badge
+        // exactly as a click does. Finder is always running, so the launch completes without a
+        // modal; polling instead of sleeping keeps it stable on a loaded machine.
+        let finderPath = "/System/Library/CoreServices/Finder.app"
+        let app = Application(id: finderPath, name: "Finder", path: finderPath,
+                             icon: nil, installationDate: Date(), isFolder: false, containedApps: nil, bundleDescription: nil)
+        library.setApplications([app])
+        RecentlyUpdatedTracker.shared.recentlyUpdated = [finderPath: Date()]
+        library.recentlyUpdatedPaths = [finderPath]
+        XCTAssertTrue(library.iconSlot(for: finderPath).isRecentlyUpdated,
+            "Precondition: the cell shows the badge before the launch")
+
+        navigation.selectedAppIndex = 0
+        XCTAssertTrue(navigation.launchSelectedApp())
+
+        // The launch records asynchronously from the LaunchServices completion handler.
+        let deadline = Date().addingTimeInterval(5)
+        while library.recentlyUpdatedPaths.contains(finderPath) && Date() < deadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        XCTAssertFalse(library.recentlyUpdatedPaths.contains(finderPath),
+            "Entering on a badged app should clear its badge, not only clicking it")
+        XCTAssertFalse(library.iconSlot(for: finderPath).isRecentlyUpdated,
+            "The cell's slot flag must flip so the sparkle disappears immediately")
+    }
+
+    func testLaunchSelectedAppOnAFolderTileOpensItWithoutClearingBadges() async throws {
+        // Folder tiles return from `launchSelectedApp` before any launch, so Enter on a folder must
+        // open it and leave badge state untouched — a folder path is not an acknowledged app launch.
+        let inner = Application(id: "/Applications/Inner.app", name: "Inner", path: "/Applications/Inner.app",
+                                icon: nil, installationDate: Date(), isFolder: false, containedApps: nil, bundleDescription: nil)
+        library.setApplications([inner])
+        let folder = try XCTUnwrap(library.createFolder(name: "Tools", appPaths: [inner.path]))
+        let folderApp = library.getFolderApplication(folder)
+        RecentlyUpdatedTracker.shared.recentlyUpdated = [folderApp.path: Date()]
+        library.recentlyUpdatedPaths = [folderApp.path]
+
+        navigation.selectedAppIndex = 0
+        XCTAssertTrue(navigation.launchSelectedApp())
+
+        XCTAssertEqual(library.currentFolderId, folder.id,
+            "Enter on a folder tile should open the folder")
+        XCTAssertTrue(library.recentlyUpdatedPaths.contains(folderApp.path),
+            "A folder tile is not an app launch and must not clear a badge")
+        XCTAssertTrue(RecentlyUpdatedTracker.shared.isRecentlyUpdated(folderApp.path),
+            "The tracker must keep the folder path's entry too")
     }
 
     // MARK: - Clear Search State

@@ -18,12 +18,19 @@ final class ConstantsTests: XCTestCase {
 
     // MARK: - UpdateMetrics (Phase 1 + 2)
 
-    func testUpdateMetricsRecentlyUpdatedBadgeSecondsMatchesNewlyInstalledWindow() {
-        // The recently-updated badge and the newly-installed badge retire on the same cadence
-        // — a user who notices one expects the other to behave the same way. Locking these
-        // together as a constant relationship catches a future edit that diverges them.
-        XCTAssertEqual(UpdateMetrics.recentlyUpdatedBadgeSeconds, ScanMetrics.newlyInstalledWindowSeconds,
-            "recentlyUpdatedBadgeSeconds should match newlyInstalledWindowSeconds")
+    func testUpdateMetricsRecentlyUpdatedBadgeWindowIsSevenDays() {
+        // Issue #15: the badge window is the fallback for an app the user never launches, and
+        // 14 days kept a weekly-updated app badged permanently. 7 days is the requested value.
+        XCTAssertEqual(UpdateMetrics.recentlyUpdatedBadgeSeconds, 7 * 24 * 60 * 60,
+            "recentlyUpdatedBadgeSeconds should be 7 days")
+    }
+
+    func testUpdateMetricsRecentlyUpdatedBadgeWindowIsNoLongerThanNewlyInstalledWindow() {
+        // The two windows are intentionally different now: only the recently-updated badge is
+        // cleared on launch, so its fallback may be shorter, never longer — a longer fallback
+        // would re-create the permanently-stuck badge of issue #15 for weekly updates.
+        XCTAssertLessThanOrEqual(UpdateMetrics.recentlyUpdatedBadgeSeconds, ScanMetrics.newlyInstalledWindowSeconds,
+            "The recently-updated fallback must not outlast the newly-installed window")
     }
 
     func testUpdateMetricsMtimeEpsilonIsOneSecond() {

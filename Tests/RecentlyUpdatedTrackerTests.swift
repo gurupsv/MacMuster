@@ -149,6 +149,24 @@ final class RecentlyUpdatedTrackerTests: XCTestCase {
             "knownBundleMtimes should NOT be pruned by age — it's the baseline for future deltas")
     }
 
+    func testBadgeOlderThanSevenDaysIsPrunedWhileSixDayBadgeSurvives() {
+        let now = Date()
+        let day: TimeInterval = 24 * 60 * 60
+        // Literal ages rather than the constant: issue #15 asks for a 7-day window, so an entry
+        // the old 14-day window kept alive must now be retired.
+        RecentlyUpdatedTracker.shared.recentlyUpdated = [
+            "/Applications/EightDays.app": now.addingTimeInterval(-8 * day),
+            "/Applications/SixDays.app": now.addingTimeInterval(-6 * day),
+        ]
+
+        RecentlyUpdatedTracker.shared.pruneExpired(now: now)
+
+        XCTAssertFalse(RecentlyUpdatedTracker.shared.isRecentlyUpdated("/Applications/EightDays.app"),
+            "A badge older than 7 days should be retired")
+        XCTAssertTrue(RecentlyUpdatedTracker.shared.isRecentlyUpdated("/Applications/SixDays.app"),
+            "A badge younger than 7 days should survive pruning")
+    }
+
     func testPruneExpiredLeavesNonExpiredEntries() {
         let now = Date()
         let recentDetectionTime = now.addingTimeInterval(-UpdateMetrics.recentlyUpdatedBadgeSeconds + 60)
@@ -251,6 +269,69 @@ final class RecentlyUpdatedTrackerTests: XCTestCase {
             "Expired recentlyUpdated entries should be evicted on load")
         XCTAssertNotNil(RecentlyUpdatedTracker.shared.knownBundleMtimes["/Applications/App.app"],
             "knownBundleMtimes should survive load (not age-evicted)")
+    }
+
+    // MARK: - Launch acknowledgement
+
+    /// Pins issue #15: launching a badged app must retire its badge, and the badge must stay
+    /// retired across the following scans until the bundle changes again.
+    func testClearRecentlyUpdatedRetiresBadgeUntilTheBundleChangesAgain() {
+        let t0 = Date()
+        let t1 = t0.addingTimeInterval(60) // bundle mtime jumped: update landed
+        let path = "/Applications/Weekly.app"
+
+        RecentlyUpdatedTracker.shared.detectUpdatedApps(currentMtimesByPath: [path: t0], now: t0)
+        RecentlyUpdatedTracker.shared.detectUpdatedApps(currentMtimesByPath: [path: t1], now: t1)
+        XCTAssertTrue(RecentlyUpdatedTracker.shared.isRecentlyUpdated(path), "Precondition: the update badged the app")
+
+        // The user launches the app: the badge is the acknowledgement that is being given.
+        RecentlyUpdatedTracker.shared.clearRecentlyUpdated(at: path)
+        XCTAssertFalse(RecentlyUpdatedTracker.shared.isRecentlyUpdated(path),
+            "Launching the app should clear its recently-updated badge")
+        XCTAssertEqual(RecentlyUpdatedTracker.shared.knownBundleMtimes[path], t1,
+            "The mtime baseline must survive the clear — it is the reference for the next delta, not badge state")
+
+        // A rescan with no new update must not resurrect the badge.
+        RecentlyUpdatedTracker.shared.detectUpdatedApps(
+            currentMtimesByPath: [path: t1], now: t1.addingTimeInterval(3600))
+        XCTAssertFalse(RecentlyUpdatedTracker.shared.isRecentlyUpdated(path),
+            "A rescan with an unchanged mtime should not re-badge an app the user already launched")
+
+        // The next real update must badge it again — that is the whole point of the reset.
+        let t2 = t1.addingTimeInterval(7 * 24 * 60 * 60)
+        RecentlyUpdatedTracker.shared.detectUpdatedApps(currentMtimesByPath: [path: t2], now: t2)
+        XCTAssertTrue(RecentlyUpdatedTracker.shared.isRecentlyUpdated(path),
+            "The next bundle change should badge the app again")
+    }
+
+    func testClearRecentlyUpdatedLeavesOtherBadgedAppsAlone() {
+        let now = Date()
+        RecentlyUpdatedTracker.shared.recentlyUpdated = [
+            "/Applications/Launched.app": now,
+            "/Applications/Untouched.app": now,
+        ]
+
+        RecentlyUpdatedTracker.shared.clearRecentlyUpdated(at: "/Applications/Launched.app")
+
+        XCTAssertFalse(RecentlyUpdatedTracker.shared.isRecentlyUpdated("/Applications/Launched.app"))
+        XCTAssertTrue(RecentlyUpdatedTracker.shared.isRecentlyUpdated("/Applications/Untouched.app"),
+            "Clearing one app's badge must not touch any other app")
+    }
+
+    func testClearRecentlyUpdatedPersistsTheRetirement() {
+        let now = Date()
+        RecentlyUpdatedTracker.shared.recentlyUpdated = ["/Applications/App.app": now]
+        RecentlyUpdatedTracker.shared.persist()
+
+        RecentlyUpdatedTracker.shared.clearRecentlyUpdated(at: "/Applications/App.app")
+        RecentlyUpdatedTracker.shared.persist() // flush the debounced write, as a quit would
+
+        // Simulate a relaunch: the tracker re-reads UserDefaults.
+        RecentlyUpdatedTracker.shared.recentlyUpdated = [:]
+        RecentlyUpdatedTracker.shared.loadFromDefaults()
+
+        XCTAssertFalse(RecentlyUpdatedTracker.shared.isRecentlyUpdated("/Applications/App.app"),
+            "A badge retired by a launch should not come back after a relaunch")
     }
 
     // MARK: - Clear

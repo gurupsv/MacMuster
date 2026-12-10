@@ -9,14 +9,20 @@ final class LibraryScanStateEdgeCaseTests: XCTestCase {
 
     override func setUp() async throws {
         clearAllUserDefaultsState()
+        // The badge tests below seed `RecentlyUpdatedTracker.shared` directly; the tracker is a
+        // singleton, so reset it around every test or its badge state leaks across the suite.
+        RecentlyUpdatedTracker.shared.clearAll()
+        RecentlyUpdatedTracker.shared.persist()
         library = LibraryScanState()
         library.isLoading = false
     }
 
     override func tearDown() async throws {
-        clearAllUserDefaultsState()
         library.cleanupTimerAndObservers()
         library = nil
+        RecentlyUpdatedTracker.shared.clearAll()
+        RecentlyUpdatedTracker.shared.persist()
+        clearAllUserDefaultsState()
     }
 
     private func makeApp(_ name: String, path: String = "/Applications/Test.app") -> Application {
@@ -244,6 +250,56 @@ final class LibraryScanStateEdgeCaseTests: XCTestCase {
 
         XCTAssertTrue(library.isRecentApp(app.path),
             "recordAppLaunch should update RecentAppsTracker")
+    }
+
+    func testRecordAppLaunchClearsRecentlyUpdatedBadge() {
+        // Pins issue #15: launching a badged app must retire its sparkles badge. Both launch
+        // routes (click → `launchAndDismiss`, keyboard → `launchSelectedApp`) funnel into
+        // `recordAppLaunch`, so this is the one place the reset has to happen.
+        let app = makeApp("Badged", path: "/Applications/Badged.app")
+        library.setApplications([app])
+        // Badge the app through the tracker, then surface it the way a scan does.
+        RecentlyUpdatedTracker.shared.recentlyUpdated = [app.path: Date()]
+        library.recentlyUpdatedPaths = Set(RecentlyUpdatedTracker.shared.recentlyUpdated.keys)
+        let slot = library.iconSlot(for: app.path)
+        XCTAssertTrue(slot.isRecentlyUpdated, "Precondition: the cell shows the badge before the launch")
+
+        library.recordAppLaunch(at: app.path)
+
+        XCTAssertFalse(library.recentlyUpdatedPaths.contains(app.path),
+            "Launching an app should remove its path from recentlyUpdatedPaths")
+        XCTAssertFalse(RecentlyUpdatedTracker.shared.isRecentlyUpdated(app.path),
+            "Launching an app should retire its badge in the tracker too")
+        XCTAssertFalse(slot.isRecentlyUpdated,
+            "The cell's slot flag must flip, or the sparkle stays on screen until the next scan")
+    }
+
+    func testRecordAppLaunchClearsOnlyTheLaunchedAppsBadge() {
+        // Launching one app must not be collateral damage for every other badge.
+        let launched = makeApp("Launched", path: "/Applications/Launched.app")
+        let other = makeApp("Other", path: "/Applications/Other.app")
+        library.setApplications([launched, other])
+        let now = Date()
+        RecentlyUpdatedTracker.shared.recentlyUpdated = [launched.path: now, other.path: now]
+        library.recentlyUpdatedPaths = Set(RecentlyUpdatedTracker.shared.recentlyUpdated.keys)
+
+        library.recordAppLaunch(at: launched.path)
+
+        XCTAssertEqual(library.recentlyUpdatedPaths, [other.path],
+            "Only the launched app's badge should be cleared")
+    }
+
+    func testRecordAppLaunchWithoutABadgeLeavesOtherBadgesIntact() {
+        let plain = makeApp("Plain", path: "/Applications/Plain.app")
+        let other = makeApp("Other", path: "/Applications/Other.app")
+        library.setApplications([plain, other])
+        RecentlyUpdatedTracker.shared.recentlyUpdated = [other.path: Date()]
+        library.recentlyUpdatedPaths = Set(RecentlyUpdatedTracker.shared.recentlyUpdated.keys)
+
+        library.recordAppLaunch(at: plain.path)
+
+        XCTAssertEqual(library.recentlyUpdatedPaths, [other.path],
+            "A launch of an unbadged app should leave the other badges untouched")
     }
 
     func testRecordAppLaunchBumpsDataVersion() {

@@ -60,10 +60,13 @@ enum UpdateMetrics {
     static let maxVersionComponents = 4
 
     /// How long an app stays badged as "recently updated" after its bundle mtime jumped.
-    /// Matches the `newlyInstalledWindowSeconds` window so the two badges (newly installed vs
-    /// recently updated) retire on the same cadence — a user who notices one expects the other
-    /// to behave the same way.
-    static let recentlyUpdatedBadgeSeconds: TimeInterval = 14 * 24 * 60 * 60 // 14 days
+    ///
+    /// This is only the fallback window for an app the user never launches: launching the app
+    /// retires its badge immediately (see `LibraryScanState.recordAppLaunch`), because the badge
+    /// means "this changed since you last opened it". Deliberately shorter than
+    /// `ScanMetrics.newlyInstalledWindowSeconds` (14 days): an app that updates weekly would
+    /// otherwise stay badged permanently, and the badge would stop carrying any signal.
+    static let recentlyUpdatedBadgeSeconds: TimeInterval = 7 * 24 * 60 * 60 // 7 days
 
     /// A mtime delta below this is ignored as noise (subsecond churn from filesystem metadata
     /// touching that isn't a real update). Mirrors `IconCacheManager.datesEqualIgnoringSubsecond`,
