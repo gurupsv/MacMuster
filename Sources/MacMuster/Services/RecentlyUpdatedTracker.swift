@@ -105,6 +105,18 @@ final class RecentlyUpdatedTracker {
         recentlyUpdated[path] != nil
     }
 
+    /// Drops the "recently updated" flag for one app, called when the user launches it: the badge
+    /// means "this bundle changed since you last opened the app", so opening it is the
+    /// acknowledgement that retires the badge. Relying on the age cutoff alone kept a
+    /// weekly-updated app badged forever, which is how the badge stops meaning anything.
+    ///
+    /// `knownBundleMtimes` is deliberately untouched — it is the baseline the next delta is
+    /// measured from, not badge state, and dropping it would re-badge the app on the next scan.
+    func clearRecentlyUpdated(at path: String) {
+        guard recentlyUpdated.removeValue(forKey: path) != nil else { return }
+        schedulePersist()
+    }
+
     /// Clears all tracked state. Used by tests and by "Clear Recently Updated" if ever exposed.
     func clearAll() {
         knownBundleMtimes.removeAll()
@@ -121,8 +133,8 @@ final class RecentlyUpdatedTracker {
         knownBundleMtimes = PreferencesStore.shared.loadKnownBundleMtimes() ?? [:]
         let savedRecentlyUpdated = PreferencesStore.shared.loadRecentlyUpdatedPaths() ?? [:]
         // Evict any persisted "recently updated" entries that have aged out while the app
-        // was not running — otherwise a relaunch after >14 days would re-badge apps that
-        // were updated just before the last quit.
+        // was not running — otherwise a relaunch after longer than the badge window would
+        // re-badge apps that were updated just before the last quit.
         let now = Date()
         let cutoff = now.addingTimeInterval(-UpdateMetrics.recentlyUpdatedBadgeSeconds)
         recentlyUpdated = savedRecentlyUpdated.filter { $0.value >= cutoff }
