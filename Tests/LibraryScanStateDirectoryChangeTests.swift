@@ -85,15 +85,17 @@ final class LibraryScanStateDirectoryChangeTests: XCTestCase {
 
     func testAddingACustomDirectoryScansWithoutWaitingForTheFileSystemSettleDelay() async throws {
         library.isLoading = false
+        // A settle delay far longer than the poll budget below: a rescan gated on it cannot finish
+        // in time, while an immediate rescan finishes in milliseconds, so the budget fails only on the bug.
+        library.fileSystemSettleDelay = 60_000_000_000
         let testDir = makeTestDirectory()
         defer { try? FileManager.default.removeItem(atPath: testDir) }
         let appBundle = try makeAppBundle(named: "NewlyAdded.app", in: testDir)
 
         library.addCustomDirectory(testDir)
 
-        // `ScanMetrics.installSettleNanoseconds` is a full second; a directory add/remove is a
-        // user action, not FSEvents churn, so it must not be gated behind that settle delay.
-        let found = await pollUntil(timeout: 0.6) {
+        // A directory add/remove is a user action, not FSEvents churn, so it must not be gated behind the settle delay.
+        let found = await pollUntil(timeout: 5) {
             self.library.displayOrder.contains { $0.path == appBundle }
         }
         XCTAssertTrue(found,
@@ -102,22 +104,25 @@ final class LibraryScanStateDirectoryChangeTests: XCTestCase {
 
     func testRemovingACustomDirectoryRescansWithoutWaitingForTheFileSystemSettleDelay() async throws {
         library.isLoading = false
+        // See the add test: the settle delay is far longer than the poll budget, so only a
+        // settle-gated rescan could miss the window.
+        library.fileSystemSettleDelay = 60_000_000_000
         let testDir = makeTestDirectory()
         defer { try? FileManager.default.removeItem(atPath: testDir) }
         let appBundle = try makeAppBundle(named: "ToBeRemoved.app", in: testDir)
 
         library.addCustomDirectory(testDir)
-        let added = await pollUntil(timeout: 1.5) {
+        let added = await pollUntil(timeout: 5) {
             self.library.displayOrder.contains { $0.path == appBundle }
         }
         XCTAssertTrue(added, "setup: the app should be visible before testing its removal")
 
         library.removeCustomDirectory(testDir)
 
-        let removed = await pollUntil(timeout: 0.6) {
+        let removed = await pollUntil(timeout: 5) {
             !self.library.displayOrder.contains { $0.path == appBundle }
         }
         XCTAssertTrue(removed,
-            "Removing a custom directory should rescan immediately, not wait out the 1s FSEvents settle delay")
+            "Removing a custom directory should rescan immediately, not wait out the FSEvents settle delay")
     }
 }

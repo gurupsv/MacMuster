@@ -1,6 +1,12 @@
 import XCTest
 @testable import MacMuster
 
+private final class DirectoryWatcherCallbackRecorder {
+    var bundlePaths: [String] = []
+    var fullRescanCount = 0
+    var changedDirectoryBatches: [[String]] = []
+}
+
 final class DirectoryWatcherTests: XCTestCase {
 
     private var tempDir: URL!
@@ -182,5 +188,108 @@ final class DirectoryWatcherTests: XCTestCase {
         XCTAssertEqual(XCTWaiter().wait(for: [callbackFinished], timeout: 0), .completed,
             "stop() must not return while its callback is still running, or a caller that frees "
             + "the watcher right after stop() returns can deallocate it out from under that callback")
+    }
+
+    // Resource churn must request a targeted refresh instead of disappearing entirely.
+    func testBundleResourceChangesRequestTargetedRefreshWithoutFullRescan() {
+        let recorder = DirectoryWatcherCallbackRecorder()
+        let watcher = DirectoryWatcher(
+            onChange: { recorder.fullRescanCount += 1 },
+            onBundleChange: { recorder.bundlePaths.append($0) }
+        )
+
+        watcher.handleEvents(["/Applications/Example.app/Contents/Resources/AppIcon.icns"])
+
+        XCTAssertEqual(recorder.bundlePaths, ["/Applications/Example.app"])
+        XCTAssertEqual(recorder.fullRescanCount, 0)
+    }
+
+    // Repeated resource paths coalesce, while separate bundle installs still request one rescan.
+    func testMixedBundleEventsAndInstallEventAreReportedIndependently() {
+        let recorder = DirectoryWatcherCallbackRecorder()
+        let watcher = DirectoryWatcher(
+            onChange: { recorder.fullRescanCount += 1 },
+            onBundleChange: { recorder.bundlePaths.append($0) }
+        )
+
+        watcher.handleEvents([
+            "/Applications/Example.app/Contents/Resources/Icon.icns",
+            "/Applications/Example.app/Contents/Info.plist",
+            "/Applications/New.app",
+            "/Applications/Another.app"
+        ])
+
+        XCTAssertEqual(recorder.bundlePaths.count, 3)
+        XCTAssertEqual(Set(recorder.bundlePaths), Set([
+            "/Applications/Example.app",
+            "/Applications/New.app",
+            "/Applications/Another.app"
+        ]))
+        XCTAssertEqual(recorder.fullRescanCount, 1)
+    }
+
+    // Bundle resolution must choose the innermost app and tolerate paths with a trailing slash.
+    func testAppBundlePathSelectsInnermostBundle() {
+        XCTAssertEqual(
+            DirectoryWatcher.appBundlePath(for: "/Applications/Xcode.app/Contents/Applications/Simulator.app/Contents/Resources/Icon.icns"),
+            "/Applications/Xcode.app/Contents/Applications/Simulator.app"
+        )
+        XCTAssertEqual(
+            DirectoryWatcher.appBundlePath(for: "/Applications/Example.app"),
+            "/Applications/Example.app"
+        )
+        XCTAssertEqual(
+            DirectoryWatcher.appBundlePath(for: "/Applications/Utilities/Terminal.app/Contents/Info.plist/"),
+            "/Applications/Utilities/Terminal.app"
+        )
+    }
+
+    // Non-bundle directory changes report normalized scope and still request a full rescan.
+    func testDirectoryOnlyEventsReportNormalizedScopeAndRequestRescan() {
+        let recorder = DirectoryWatcherCallbackRecorder()
+        let watcher = DirectoryWatcher(
+            onChange: { recorder.fullRescanCount += 1 },
+            onBundleChange: { recorder.bundlePaths.append($0) },
+            onDirectoryChange: { recorder.changedDirectoryBatches.append($0) }
+        )
+
+        watcher.handleEvents(["/Applications/Vendor/../Vendor/Products"])
+
+        XCTAssertEqual(recorder.changedDirectoryBatches.flatMap { $0 }, ["/Applications/Vendor/Products"])
+        XCTAssertEqual(recorder.fullRescanCount, 1)
+        XCTAssertEqual(recorder.bundlePaths, [])
+    }
+
+    // Finder's dotfile writes, at the root or inside a bundle, must reach no callback at all.
+    // Otherwise every visit to /Applications would trigger a full rescan.
+    func testDotfileOnlyEventsReachNoCallback() {
+        let recorder = DirectoryWatcherCallbackRecorder()
+        let watcher = DirectoryWatcher(
+            onChange: { recorder.fullRescanCount += 1 },
+            onBundleChange: { recorder.bundlePaths.append($0) },
+            onDirectoryChange: { recorder.changedDirectoryBatches.append($0) }
+        )
+
+        watcher.handleEvents(["/Applications/.DS_Store", "/Applications/Example.app/.DS_Store"])
+
+        XCTAssertEqual(recorder.bundlePaths, [])
+        XCTAssertEqual(recorder.changedDirectoryBatches, [])
+        XCTAssertEqual(recorder.fullRescanCount, 0)
+    }
+
+    // A name that only contains ".app" without the suffix is an ordinary directory, not a bundle.
+    func testNamesThatOnlyContainAppAreTreatedAsDirectories() {
+        let recorder = DirectoryWatcherCallbackRecorder()
+        let watcher = DirectoryWatcher(
+            onChange: { recorder.fullRescanCount += 1 },
+            onBundleChange: { recorder.bundlePaths.append($0) },
+            onDirectoryChange: { recorder.changedDirectoryBatches.append($0) }
+        )
+
+        watcher.handleEvents(["/Applications/Foo.application/Bar"])
+
+        XCTAssertEqual(recorder.bundlePaths, [])
+        XCTAssertEqual(recorder.changedDirectoryBatches.flatMap { $0 }, ["/Applications/Foo.application/Bar"])
+        XCTAssertEqual(recorder.fullRescanCount, 1)
     }
 }

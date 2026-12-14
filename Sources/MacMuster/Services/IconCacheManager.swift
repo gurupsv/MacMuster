@@ -54,6 +54,45 @@ nonisolated final class IconCacheManager: @unchecked Sendable {
     static let shared = IconCacheManager()
     private init() {}
 
+    /// Guards the per-path load bookkeeping below. Held only for dictionary and set updates and
+    /// for the final publication check: PNG encoding and disk writes happen outside it, because
+    /// the main actor takes this lock on every icon batch (`isCurrentIconLoad`).
+    private let iconLoadLock = NSLock()
+    /// The newest load for each path. Only that load may publish, so a superseded decode is dropped.
+    private var iconLoadIDs: [String: UUID] = [:]
+    /// Paths whose forced refresh has purged the cache but not yet published a replacement. Reads
+    /// are refused while a path is in this set, so a purged variant cannot be served back.
+    private var forcedRefreshPending = Set<String>()
+
+    /// Starts a load for `appPath` and returns its identity. A forced load purges every appearance
+    /// variant *before* it becomes current. Nothing else can then publish or read a stale variant
+    /// in between, and a later ordinary load that supersedes this one cannot skip the purge.
+    func beginIconLoad(for appPath: String, force: Bool) -> UUID {
+        if force { deleteCacheAllAppearances(for: appPath) }
+        iconLoadLock.lock()
+        defer { iconLoadLock.unlock() }
+        let id = UUID()
+        iconLoadIDs[appPath] = id
+        if force { forcedRefreshPending.insert(appPath) }
+        return id
+    }
+
+    func isCurrentIconLoad(_ id: UUID, for appPath: String) -> Bool {
+        iconLoadLock.lock()
+        defer { iconLoadLock.unlock() }
+        return iconLoadIDs[appPath] == id
+    }
+
+    /// Ends a load. Only the current load clears the forced-refresh marker: a superseded load must
+    /// not lift it while the load that replaced it is still decoding.
+    func finishIconLoad(_ id: UUID, for appPath: String) {
+        iconLoadLock.lock()
+        defer { iconLoadLock.unlock() }
+        if iconLoadIDs[appPath] == id {
+            forcedRefreshPending.remove(appPath)
+        }
+    }
+
 
     /// In-memory layer in front of the disk cache. A cache hit here skips the SHA256 key
     /// derivation, 5 file-existence/stat syscalls, two disk reads (meta + icon), the JSON decode,
@@ -158,7 +197,13 @@ nonisolated final class IconCacheManager: @unchecked Sendable {
     /// hit). Only on a miss — or a hit whose bundle has since changed — does it fall through to
     /// the on-disk cache (two disk reads + decode). A disk hit is then promoted into the memory
     /// cache so subsequent reads for the same path cost just the one `stat`.
-    func cachedIcon(for appPath: String, appearance: IconAppearance) -> NSImage? {
+    func cachedIcon(for appPath: String, appearance: IconAppearance, loadID: UUID? = nil) -> NSImage? {
+        iconLoadLock.lock()
+        let isPendingForcedRefresh = forcedRefreshPending.contains(appPath)
+        let isCurrentLoad = loadID.map { iconLoadIDs[appPath] == $0 } ?? true
+        iconLoadLock.unlock()
+        guard !isPendingForcedRefresh, isCurrentLoad else { return nil }
+
         let memKey = memoryCacheKey(appPath, appearance: appearance)
         // One stat up front, shared by the memory and disk checks below. Both layers are caching
         // "the icon as of some mtime", so neither can be trusted without knowing the current one.
@@ -213,7 +258,17 @@ nonisolated final class IconCacheManager: @unchecked Sendable {
                 return nil
             }
             let nsImage = NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
-            storeInMemory(nsImage, key: memKey, renderedFor: bundleMtime)
+            if let loadID {
+                iconLoadLock.lock()
+                guard iconLoadIDs[appPath] == loadID, !forcedRefreshPending.contains(appPath) else {
+                    iconLoadLock.unlock()
+                    return nil
+                }
+                storeInMemory(nsImage, key: memKey, renderedFor: bundleMtime)
+                iconLoadLock.unlock()
+            } else {
+                storeInMemory(nsImage, key: memKey, renderedFor: bundleMtime)
+            }
             return nsImage
         } catch {
             // If PNG decode fails, delete corrupted cache entry
@@ -243,35 +298,69 @@ nonisolated final class IconCacheManager: @unchecked Sendable {
     /// and every later freshness check would then call the stale icon current. Callers that did
     /// not read one first can omit it.
     func cacheIcon(_ icon: NSImage, for appPath: String, appearance: IconAppearance, bundleMtime preRasterMtime: Date? = nil) -> NSImage {
-        let memKey = memoryCacheKey(appPath, appearance: appearance)
-
         // Read the mtime before storing, not after: a memory entry with no recorded mtime cannot
         // be validated on the way back out, so it would be discarded on the next read.
         guard let bundleMtime = preRasterMtime ?? currentBundleModificationTime(for: appPath) else {
             return icon
         }
-
-        // Store icon as PNG for smaller size, faster round-trip, and format-stability across OS versions.
-        var resident = icon
-        var pngData: Data?
-        if let cgImage = icon.cgImage(forProposedRect: nil, context: nil, hints: nil),
-           let data = Self.pngData(for: cgImage) {
-            pngData = data
-            if let source = CGImageSourceCreateWithData(data as CFData, nil),
-               let lazy = CGImageSourceCreateImageAtIndex(source, 0, nil) {
-                // Keep the caller's point size so an in-memory hit reads exactly as it did before.
-                resident = NSImage(cgImage: lazy, size: icon.size)
-            }
+        let encoded = Self.encodeForCache(icon)
+        storeInMemory(encoded.resident, key: memoryCacheKey(appPath, appearance: appearance), renderedFor: bundleMtime)
+        if let png = encoded.png {
+            writeCacheFiles(png, for: appPath, appearance: appearance, bundleMtime: bundleMtime)
         }
-        storeInMemory(resident, key: memKey, renderedFor: bundleMtime)
+        return encoded.resident
+    }
 
-        guard let pngData else { return resident }
+    /// Publishes a decoded icon for a load, and returns the image the caller should keep. Returns nil
+    /// when the load is no longer current or was cancelled before publication.
+    ///
+    /// Encoding and the disk write run without the lock. The memory entry and the forced-refresh
+    /// marker are updated in one locked step, after a final check that the load is still current
+    /// and not cancelled. A file written by a load that is superseded during the write stays valid:
+    /// it carries the mtime read before rasterizing, so a changed bundle invalidates it on read.
+    @discardableResult
+    func cacheIcon(_ icon: NSImage, for appPath: String, appearance: IconAppearance, bundleMtime: Date?, loadID: UUID) -> NSImage? {
+        guard isCurrentIconLoad(loadID, for: appPath) else { return nil }
+        let stamp = bundleMtime ?? currentBundleModificationTime(for: appPath)
+        let encoded = Self.encodeForCache(icon)
+        if let stamp, let png = encoded.png {
+            writeCacheFiles(png, for: appPath, appearance: appearance, bundleMtime: stamp)
+        }
+
+        iconLoadLock.lock()
+        defer { iconLoadLock.unlock() }
+        guard iconLoadIDs[appPath] == loadID, !Task.isCancelled else { return nil }
+        if let stamp {
+            storeInMemory(encoded.resident, key: memoryCacheKey(appPath, appearance: appearance), renderedFor: stamp)
+        }
+        forcedRefreshPending.remove(appPath)
+        return encoded.resident
+    }
+
+    /// PNG-encodes an icon and returns the image to keep: the lazily decoded PNG when encoding
+    /// succeeded, else the caller's bitmap. Keeping the PNG-backed form is what keeps a cold load
+    /// cheap, since a rasterized bitmap is 160 KB per icon and nothing is lazy about it.
+    nonisolated private static func encodeForCache(_ icon: NSImage) -> (resident: NSImage, png: Data?) {
+        guard let cgImage = icon.cgImage(forProposedRect: nil, context: nil, hints: nil),
+              let data = pngData(for: cgImage) else {
+            return (icon, nil)
+        }
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let lazy = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+            return (icon, data)
+        }
+        // Keep the caller's point size so an in-memory hit reads exactly as it did before.
+        return (NSImage(cgImage: lazy, size: icon.size), data)
+    }
+
+    /// Writes the icon file and its metadata sidecar. Failure is silent: the cache is not critical.
+    private func writeCacheFiles(_ png: Data, for appPath: String, appearance: IconAppearance, bundleMtime: Date) {
         do {
             try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
             let cacheKey = cacheKey(for: appPath, appearance: appearance)
             let iconURL = cacheDir.appendingPathComponent(cacheKey, isDirectory: false)
             let metaURL = cacheDir.appendingPathComponent(cacheKey + ".meta", isDirectory: false)
-            try pngData.write(to: iconURL)
+            try png.write(to: iconURL)
 
             let entry = CacheEntry(appPath: appPath, bundleMtime: bundleMtime, appearance: appearance)
             let metaData = try JSONEncoder().encode(entry)
@@ -279,7 +368,6 @@ nonisolated final class IconCacheManager: @unchecked Sendable {
         } catch {
             // Silent failure — cache write is not critical
         }
-        return resident
     }
 
     nonisolated private static func pngData(for image: CGImage) -> Data? {
@@ -439,6 +527,13 @@ nonisolated final class IconCacheManager: @unchecked Sendable {
     func cacheKey(for appPath: String, appearance: IconAppearance) -> String {
         let digest = SHA256.hash(data: Data(variantKey(appPath, appearance: appearance).utf8))
         return digest.hexString
+    }
+
+    /// Invalidates a stale theme variant when a forced refresh rebuilds the current one.
+    func invalidateOtherAppearanceVariants(for appPath: String, keeping appearance: IconAppearance) {
+        for variant in IconAppearance.allCases where variant != appearance {
+            deleteCache(for: appPath, appearance: variant)
+        }
     }
 
     /// Deletes every cached appearance variant for an app — used when the app itself is gone.

@@ -142,6 +142,7 @@ class NavigationSelection {
         // first — so nothing is currently miscounted. But it is one keybinding away from silently
         // dropping every keyboard-initiated launch out of Recently Launched and Most Used, which
         // is the kind of bug that is noticed months later and never traced back.
+        library.refreshIconTask(for: app.path)
         ApplicationService.shared.launchApplication(at: app.path) { [weak library] success in
             guard success else { return }
             library?.recordAppLaunch(at: app.path)

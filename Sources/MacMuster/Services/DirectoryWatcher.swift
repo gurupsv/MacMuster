@@ -19,9 +19,17 @@ final class DirectoryWatcher {
     private var stream: FSEventStreamRef?
     private let queue = DispatchQueue(label: "com.macmuster.directory-watcher", qos: .utility)
     private let onChange: () -> Void
+    private let onBundleChange: (String) -> Void
+    private let onDirectoryChange: ([String]) -> Void
 
-    init(onChange: @escaping () -> Void) {
+    init(
+        onChange: @escaping () -> Void,
+        onBundleChange: @escaping (String) -> Void = { _ in },
+        onDirectoryChange: @escaping ([String]) -> Void = { _ in }
+    ) {
         self.onChange = onChange
+        self.onBundleChange = onBundleChange
+        self.onDirectoryChange = onDirectoryChange
     }
 
     deinit {
@@ -94,9 +102,35 @@ final class DirectoryWatcher {
         queue.sync {}
     }
 
-    private func handleEvents(_ paths: [String]) {
-        guard paths.contains(where: { !Self.isInsideAppBundle($0) && !Self.isDotfileChurn($0) }) else { return }
-        onChange()
+    func handleEvents(_ paths: [String]) {
+        var shouldRescan = false
+        var changedBundles = Set<String>()
+        var changedDirectories = Set<String>()
+        for path in paths where !Self.isDotfileChurn(path) {
+            if let bundlePath = Self.appBundlePath(for: path) {
+                changedBundles.insert(bundlePath)
+                // A path naming the bundle itself can be either an install/removal or an update.
+                // The targeted refresh below is a no-op for an app not yet in the catalog.
+                if !Self.isInsideAppBundle(path) { shouldRescan = true }
+            } else if !Self.isInsideAppBundle(path) {
+                shouldRescan = true
+                changedDirectories.insert((path as NSString).standardizingPath)
+            }
+        }
+
+        for bundlePath in changedBundles { onBundleChange(bundlePath) }
+        if !changedDirectories.isEmpty { onDirectoryChange(Array(changedDirectories)) }
+        if shouldRescan { onChange() }
+    }
+
+    /// Returns the innermost app bundle containing `path`, including `path` itself when it names
+    /// a bundle. FSEvents reports canonical paths, so callers can reconcile this with scanned app
+    /// paths without relying on a bundle root's modification time (nested resources may change
+    /// without touching that root).
+    static func appBundlePath(for path: String) -> String? {
+        let components = (path as NSString).pathComponents.filter { $0 != "/" }
+        guard let bundleIndex = components.lastIndex(where: { $0.hasSuffix(".app") }) else { return nil }
+        return "/" + components.prefix(bundleIndex + 1).joined(separator: "/")
     }
 
     /// Fully resolves a path, following symlinks in every component.

@@ -35,12 +35,24 @@ class LibraryScanState {
     var displayOrder: [Application] = []
     var appPathIndex: [String: Application] = [:]
     var dataVersion: Int = 0
-
+    @ObservationIgnored
+    var iconLoader: @MainActor ([Application]) async -> [(String, NSImage)] = { apps in
+        await IconService.shared.loadMissingIcons(for: apps, force: true)
+    }
+    @ObservationIgnored
+    var iconRefreshScheduler: @MainActor (UInt64) async -> Void = { delay in
+        try? await Task.sleep(nanoseconds: delay)
+    }
+    /// The quiet period a filesystem-triggered rescan waits for. A seam so tests can prove that a
+    /// user-initiated directory change skips it, without depending on the real one-second wait.
+    @ObservationIgnored
+    var fileSystemSettleDelay: UInt64 = ScanMetrics.installSettleNanoseconds
     private struct ScanCache {
         let dirMtimes: [String: Date]
         let timestamp: Date
     }
     private var scanCache: ScanCache?
+    @ObservationIgnored private var pendingIconRefreshScopes = Set<String>()
     var hiddenAppPaths: Set<String> = [] {
         didSet { dataVersion += 1; PreferencesStore.shared.saveHiddenApps(hiddenAppPaths); updateFilteredApps() }
     }
@@ -149,6 +161,11 @@ class LibraryScanState {
     private var cacheRefreshTimer: Timer?
     private var directoryWatcher: DirectoryWatcher?
     private var pendingRescanTask: Task<Void, Never>?
+    private var pendingRescanTaskID: UUID?
+    private var pendingImmediateRescan = false
+    private var pendingRescanAfterCurrent = false
+    private var pendingIconRefreshTasks: [String: (id: UUID, task: Task<Void, Never>)] = [:]
+    private var pendingIconRefreshScheduleTasks: [String: (id: UUID, task: Task<Void, Never>)] = [:]
     weak var settings: SettingsAppearance?
     weak var navigation: NavigationSelection?
 
@@ -313,9 +330,20 @@ class LibraryScanState {
     /// backstop for anything the watcher misses (a stream dropped across sleep, a directory that
     /// did not exist when the watcher started).
     private func startWatchingScanDirectories() {
-        let watcher = directoryWatcher ?? DirectoryWatcher { [weak self] in
-            Task { @MainActor in self?.scheduleFileSystemRescan() }
-        }
+        let watcher = directoryWatcher ?? DirectoryWatcher(
+            onChange: { [weak self] in
+                Task { @MainActor in self?.scheduleFileSystemRescan() }
+            },
+            onBundleChange: { [weak self] path in
+                Task { @MainActor in self?.scheduleIconRefresh(for: path) }
+            },
+            onDirectoryChange: { [weak self] paths in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.noteDirectoryChanges(paths)
+                }
+            }
+        )
         directoryWatcher = watcher
         watcher.start(paths: allScanDirectories)
     }
@@ -325,13 +353,33 @@ class LibraryScanState {
     /// Installing an app is hundreds of writes over a noticeable stretch of time, and scanning
     /// partway through would surface a half-copied bundle. Each FSEvents-driven call pushes the
     /// rescan out, so the scan lands once the directory has been quiet for `delay`
-    /// (`installSettleNanoseconds`). A directory add/remove is a deliberate user action rather
-    /// than filesystem churn, so it passes `delay: 0` to skip that settle — but still goes
-    /// through here rather than calling `refreshDisplayOrder` directly, so a scan already in
-    /// flight gets queued behind instead of silently dropped.
-    private func scheduleFileSystemRescan(delay: UInt64 = ScanMetrics.installSettleNanoseconds) {
+    /// (`fileSystemSettleDelay` when nil, which is the default). A directory add/remove is a
+    /// deliberate user action rather than filesystem churn, so it passes `delay: 0` to skip that
+    /// settle — but still goes through here rather than calling `refreshDisplayOrder` directly,
+    /// so a scan already in flight gets queued behind instead of silently dropped.
+    private func scheduleFileSystemRescan(delay: UInt64? = nil) {
+        let delay = delay ?? fileSystemSettleDelay
+        if delay > 0, pendingImmediateRescan {
+            // A user-requested directory removal/addition already has an immediate scan queued.
+            // Keep any watcher event that arrives during it for a follow-up instead of delaying it.
+            pendingRescanAfterCurrent = true
+            return
+        }
         pendingRescanTask?.cancel()
+        let id = UUID()
+        pendingRescanTaskID = id
+        pendingImmediateRescan = delay == 0
         pendingRescanTask = Task { @MainActor [weak self] in
+            defer {
+                if let self, self.pendingRescanTaskID == id {
+                    self.pendingRescanTask = nil
+                    self.pendingRescanTaskID = nil
+                    let shouldRescanAgain = self.pendingRescanAfterCurrent
+                    self.pendingRescanAfterCurrent = false
+                    self.pendingImmediateRescan = false
+                    if shouldRescanAgain { self.scheduleFileSystemRescan() }
+                }
+            }
             if delay > 0 {
                 try? await Task.sleep(nanoseconds: delay)
             }
@@ -349,6 +397,72 @@ class LibraryScanState {
         }
     }
 
+    /// Retains ambiguous directory events until a watcher-driven scan can target their catalogued apps.
+    func noteDirectoryChanges(_ paths: [String]) {
+        pendingIconRefreshScopes.formUnion(paths.map { ($0 as NSString).standardizingPath })
+    }
+
+    @discardableResult
+    func scheduleIconRefresh(for observedBundlePath: String) -> Task<Void, Never>? {
+        guard let path = catalogPath(forObservedBundle: observedBundlePath) else { return nil }
+        pendingIconRefreshScheduleTasks[observedBundlePath]?.task.cancel()
+        let id = UUID()
+        let task = Task { @MainActor [weak self] in
+            guard let scheduler = self?.iconRefreshScheduler else { return }
+            await scheduler(ScanMetrics.installSettleNanoseconds)
+            guard !Task.isCancelled, let self else { return }
+            await self.refreshIconTask(for: path).value
+            if self.pendingIconRefreshScheduleTasks[observedBundlePath]?.id == id {
+                self.pendingIconRefreshScheduleTasks[observedBundlePath] = nil
+            }
+        }
+        pendingIconRefreshScheduleTasks[observedBundlePath] = (id, task)
+        return task
+    }
+
+    private func catalogPath(forObservedBundle observedPath: String) -> String? {
+        if appPathIndex[observedPath] != nil { return observedPath }
+        return appPathIndex.first { path, app in
+            !app.isFolder && app.resolvedPath == observedPath
+        }?.key
+    }
+
+    @discardableResult
+    func refreshIconTask(for path: String) -> Task<Void, Never> {
+        let previous = pendingIconRefreshTasks[path]?.task
+        previous?.cancel()
+        let id = UUID()
+        let task = Task { @MainActor [weak self] in
+            await previous?.value
+            guard !Task.isCancelled, let self else { return }
+            await self.refreshIcon(for: path, loadIcons: self.iconLoader)
+            if self.pendingIconRefreshTasks[path]?.id == id {
+                self.pendingIconRefreshTasks[path] = nil
+            }
+        }
+        pendingIconRefreshTasks[path] = (id, task)
+        return task
+    }
+
+    /// Re-decodes one app icon and republishes its tile and any folder composites that contain it.
+    /// The optional loader is an internal test seam; production always bypasses the icon cache so
+    /// nested-resource updates are visible even when the bundle root's mtime did not move.
+    func refreshIcon(
+        for path: String,
+        loadIcons: @MainActor ([Application]) async -> [(String, NSImage)] = { apps in
+            await IconService.shared.loadMissingIcons(for: apps, force: true)
+        }
+    ) async {
+        guard let app = appPathIndex[path], !app.isFolder else { return }
+        let exists = await Task.detached(priority: .utility) {
+            FileManager.default.fileExists(atPath: path)
+        }.value
+        guard exists else { return }
+        let refreshedIcons = await loadIcons([app])
+        guard !Task.isCancelled else { return }
+        if !refreshedIcons.isEmpty { applyLoadedIcons(refreshedIcons) }
+    }
+
     func cleanupTimerAndObservers() {
         refreshTimer?.invalidate()
         refreshTimer = nil
@@ -356,6 +470,13 @@ class LibraryScanState {
         cacheRefreshTimer = nil
         pendingRescanTask?.cancel()
         pendingRescanTask = nil
+        pendingRescanTaskID = nil
+        pendingImmediateRescan = false
+        pendingRescanAfterCurrent = false
+        for entry in pendingIconRefreshTasks.values { entry.task.cancel() }
+        pendingIconRefreshTasks.removeAll()
+        for entry in pendingIconRefreshScheduleTasks.values { entry.task.cancel() }
+        pendingIconRefreshScheduleTasks.removeAll()
         directoryWatcher?.stop()
         directoryWatcher = nil
         // Flush any pending badge state so a quit right after a detected update doesn't lose it.
@@ -644,8 +765,30 @@ class LibraryScanState {
         let result = await Task.detached(priority: .utility) {
             ApplicationScanner.shared.scanDirectories(directories: allDirs)
         }.value
+        let changedExistingAppPaths = reason == .fileSystemEvent
+            ? result.apps.compactMap { scannedApp -> String? in
+                guard !scannedApp.isFolder,
+                      let existingApp = appPathIndex[scannedApp.path],
+                      !existingApp.isFolder,
+                      existingApp.installationDate != scannedApp.installationDate else { return nil }
+                return scannedApp.path
+            }
+            : []
+        let observedDirectoryScopes = reason == .fileSystemEvent ? pendingIconRefreshScopes : []
+        if reason == .fileSystemEvent { pendingIconRefreshScopes.subtract(observedDirectoryScopes) }
+        let directoryChangedAppPaths = result.apps.compactMap { app -> String? in
+            guard !app.isFolder, appPathIndex[app.path]?.isFolder == false else { return nil }
+            let matchesObservedDirectory = observedDirectoryScopes.contains { scope in
+                [app.path, app.resolvedPath].contains { $0 == scope || $0.hasPrefix(scope + "/") }
+            }
+            return matchesObservedDirectory ? app.path : nil
+        }
+        let targetedIconRefreshPaths = Set(changedExistingAppPaths + directoryChangedAppPaths)
         scanCache = ScanCache(dirMtimes: currentMtimes, timestamp: Date())
 
+        // Directory-only FSEvents are ambiguous: refresh catalogued apps beneath the changed
+        // directory so replacement detection does not depend on the bundle-root timestamp. Keep
+        // those scopes until a watcher-driven scan consumes them; a scheduled scan may run first.
         // A rescan that found exactly what is already shown has nothing to apply. Replacing the
         // catalog anyway rebuilt the index, bumped `dataVersion` (re-evaluating `ContentView.body`)
         // and recomputed the display for no visible change. "Refresh Now" is exempt: it exists to
@@ -653,6 +796,9 @@ class LibraryScanState {
         if !reason.rebuildsIcons, Self.catalogsMatch(result.apps, displayOrder) {
             refreshCategoryCounts()   // still ages "Newly Installed" and friends
             await loadMissingIcons()  // still retries any icon that failed to load
+            for path in targetedIconRefreshPaths {
+                await refreshIconTask(for: path).value
+            }
             updateRecentlyUpdatedBadges()   // still ages badges; persists only on a real change
             return
         }
@@ -677,6 +823,9 @@ class LibraryScanState {
         dataVersion += 1
         self.updateFilteredApps()
         await self.loadMissingIcons()
+        for path in targetedIconRefreshPaths {
+            await refreshIconTask(for: path).value
+        }
         self.updateRecentApps()
         updateRecentlyUpdatedBadges()
     }

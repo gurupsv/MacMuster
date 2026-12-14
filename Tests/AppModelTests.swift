@@ -766,4 +766,52 @@ final class AppModelTests: XCTestCase {
             XCTAssertEqual(restored, mode, "PresentationMode '\(raw)' should round-trip")
         }
     }
+
+    // A click must request the targeted icon refresh without waiting for launch dismissal or completion.
+    func testLaunchAndDismissRefreshesClickedAppWithoutDismissingImmediately() async {
+        let bundleURL = makeTemporaryBundleDirectory()
+        defer { try? FileManager.default.removeItem(at: bundleURL) }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: bundleURL.path))
+
+        let app = Application(id: bundleURL.path, name: "Temporary App", path: bundleURL.path, icon: nil, installationDate: Date(), isFolder: false, containedApps: nil, bundleDescription: nil)
+        appModel.setApplications([app])
+
+        let service = ApplicationService.shared
+        let originalOpener = service.opener
+        defer { service.opener = originalOpener }
+        var openedURLs: [URL] = []
+        service.opener = { url, _, _ in openedURLs.append(url) }
+
+        let iconRefreshRequested = expectation(description: "targeted icon refresh requested")
+        var requestedPaths: [String] = []
+        appModel.library.iconLoader = { applications in
+            requestedPaths = applications.map(\.path)
+            iconRefreshRequested.fulfill()
+            return []
+        }
+
+        var scheduledDurations: [UInt64] = []
+        appModel.launchDismissalDuration = { 123 }
+        appModel.scheduleLaunchDismissal = { duration, _ in
+            scheduledDurations.append(duration)
+            return Task { }
+        }
+        var dismissalCount = 0
+        appModel.dismissLauncher = { dismissalCount += 1 }
+
+        appModel.launchAndDismiss(app)
+        await fulfillment(of: [iconRefreshRequested], timeout: 2)
+
+        XCTAssertEqual(openedURLs, [bundleURL])
+        XCTAssertEqual(requestedPaths, [app.path])
+        XCTAssertEqual(scheduledDurations, [123])
+        XCTAssertEqual(dismissalCount, 0)
+    }
+
+    private func makeTemporaryBundleDirectory() -> URL {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AppModelLaunch-\(UUID().uuidString).app", isDirectory: true)
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
 }
