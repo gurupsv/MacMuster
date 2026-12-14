@@ -139,6 +139,7 @@ Sources/MacMuster/
 ├── AppEntry.swift                 # @main; Settings-scene stub + NSApplicationDelegateAdaptor
 ├── AppDelegate.swift              # Lifecycle, singleton wiring, stray-window sweep, appearance change
 ├── AppModel.swift                 # @Observable FACADE over 3 sub-objects (Issue #5 — do not extend)
+├── LaunchDismissal.swift          # Post-launch hide timing/scheduler/action; replaceable by tests (restore defaults)
 ├── SettingsAppearance.swift       # @Observable; appearance/behavior settings, self-persisting didSet
 ├── LibraryScanState.swift         # @Observable; catalog, icons, IconSlot, folders, custom order, refresh
 ├── LibraryScanState+Display.swift # Categories, cached display pipeline, search ranking

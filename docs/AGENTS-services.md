@@ -17,7 +17,7 @@ Sources/MacMuster/Services/
 ├── ActivationManager.swift      # Global hotkey + hot corner; `HotCorner`, `HotkeyFormatter`
 ├── RecentAppsTracker.swift / RecentlyUpdatedTracker.swift / RunningAppTracker.swift
 ├── UpdateChecker.swift          # Opt-in release check (the only network code) — see Security & privacy contract
-├── DirectoryWatcher.swift       # FSEvents install/remove detection + per-bundle rewrite signals (see platform-hacks item 10)
+├── DirectoryWatcher.swift       # FSEvents install/remove detection; icon-relevant in-bundle writes (`affectsAppIcon`) → debounced forced icon refresh, other in-bundle churn dropped (`handleEvents`). Directory-only events become scopes (`noteDirectoryChanges`); a watcher-driven rescan force-refreshes only catalogued apps under a scope whose bundle inode changed since the recorded baseline (`bundleFileNumbers`), never their unchanged siblings. Launch refresh is separate and staleness-gated (`LibraryScanState.refreshIconIfStaleTask`)
 ├── SmartFolderCatalog.swift     # 9 predefined categories (displayName + rawValue) + `sanitizedFolders` untrusted-input guard
 ├── SmartFolderAssigner.swift    # pure 3-tier classifier → `SmartFolderPlan` (bundle ID → vendor → name)
 ├── BundleInfoReader.swift       # off-main `Info.plist` → `BundleInfo` (size-capped, fails soft)

@@ -53,6 +53,12 @@ class LibraryScanState {
     }
     private var scanCache: ScanCache?
     @ObservationIgnored private var pendingIconRefreshScopes = Set<String>()
+    /// Each catalogued bundle's inode as of the last scan that was allowed to record it. A
+    /// directory-only event names a folder, not an app, so without this every app in that folder
+    /// looked "possibly replaced": one install into `/Applications` force-re-decoded the whole
+    /// folder. A bundle swapped in by rename gets a new inode even when it keeps its old mtime,
+    /// so comparing inodes narrows the refresh to the app that was actually replaced.
+    @ObservationIgnored private var bundleFileNumbers: [String: UInt64] = [:]
     var hiddenAppPaths: Set<String> = [] {
         didSet { dataVersion += 1; PreferencesStore.shared.saveHiddenApps(hiddenAppPaths); updateFilteredApps() }
     }
@@ -231,9 +237,12 @@ class LibraryScanState {
         // Reclaim cache directories from superseded key schemes, which nothing else deletes.
         IconCacheManager.shared.removeSupersededCaches()
         let allDirs = currentScanDirectories
-        let result = await Task.detached(priority: .userInitiated) {
-            ApplicationScanner.shared.scanDirectories(directories: allDirs)
+        let (result, bundleFileNumbers) = await Task.detached(priority: .userInitiated) {
+            let result = ApplicationScanner.shared.scanDirectories(directories: allDirs)
+            return (result, Self.readBundleFileNumbers(of: result.apps))
         }.value
+        // The baseline the watcher's directory events are later compared against.
+        recordBundleFileNumbers(bundleFileNumbers, scannedApps: result.apps)
         self.displayOrder = self.sortedApplications(result.apps)
         rebuildAppPathIndex()
         dataVersion += 1
@@ -402,6 +411,44 @@ class LibraryScanState {
         pendingIconRefreshScopes.formUnion(paths.map { ($0 as NSString).standardizingPath })
     }
 
+    /// True when the app's scanned or resolved path is a scope or lies beneath one.
+    private static func isUnder(_ app: Application, anyOf scopes: Set<String>) -> Bool {
+        guard !scopes.isEmpty else { return false }
+        return scopes.contains { scope in
+            [app.path, app.resolvedPath].contains { $0 == scope || $0.hasPrefix(scope + "/") }
+        }
+    }
+
+    /// Reads each scanned bundle's inode. One `stat` per app, run inside the scan's detached task,
+    /// next to the scan's own per-app `stat`. `attributesOfItem` does not follow a symlinked
+    /// bundle, matching the scanner.
+    nonisolated static func readBundleFileNumbers(of apps: [Application]) -> [String: UInt64] {
+        var numbers: [String: UInt64] = [:]
+        numbers.reserveCapacity(apps.count)
+        for app in apps where !app.isFolder {
+            guard let attributes = try? FileManager.default.attributesOfItem(atPath: app.path),
+                  let number = (attributes[.systemFileNumber] as? NSNumber)?.uint64Value else { continue }
+            numbers[app.path] = number
+        }
+        return numbers
+    }
+
+    /// Replaces the inode baseline with this scan's readings, except for apps under a scope that
+    /// no watcher-driven scan has consumed yet. Those keep their pre-event baseline (or stay
+    /// unrecorded), so a scheduled scan that lands first cannot erase the evidence of a replacement.
+    private func recordBundleFileNumbers(_ fresh: [String: UInt64], scannedApps: [Application]) {
+        var updated: [String: UInt64] = [:]
+        updated.reserveCapacity(fresh.count)
+        for app in scannedApps where !app.isFolder {
+            if Self.isUnder(app, anyOf: pendingIconRefreshScopes) {
+                if let baseline = bundleFileNumbers[app.path] { updated[app.path] = baseline }
+            } else if let number = fresh[app.path] {
+                updated[app.path] = number
+            }
+        }
+        bundleFileNumbers = updated
+    }
+
     @discardableResult
     func scheduleIconRefresh(for observedBundlePath: String) -> Task<Void, Never>? {
         guard let path = catalogPath(forObservedBundle: observedBundlePath) else { return nil }
@@ -427,15 +474,26 @@ class LibraryScanState {
         }?.key
     }
 
+    /// Launch-time refresh. Every launch calls this, so an unchanged bundle must cost one `stat` and
+    /// a cache hit, not a decode: an unconditional forced decode here defeated the icon cache on
+    /// every click. A refresh already pending for this app is joined, not replaced. A bundle-change
+    /// refresh is forced for a reason the cache cannot see (a nested `.icns` rewrite leaves the root
+    /// mtime alone), so a fresh-looking cache must not turn that pending refresh into a no-op.
     @discardableResult
-    func refreshIconTask(for path: String) -> Task<Void, Never> {
+    func refreshIconIfStaleTask(for path: String) -> Task<Void, Never> {
+        if let pending = pendingIconRefreshTasks[path]?.task { return pending }
+        return refreshIconTask(for: path, onlyIfStale: true)
+    }
+
+    @discardableResult
+    func refreshIconTask(for path: String, onlyIfStale: Bool = false) -> Task<Void, Never> {
         let previous = pendingIconRefreshTasks[path]?.task
         previous?.cancel()
         let id = UUID()
         let task = Task { @MainActor [weak self] in
             await previous?.value
             guard !Task.isCancelled, let self else { return }
-            await self.refreshIcon(for: path, loadIcons: self.iconLoader)
+            await self.refreshIcon(for: path, onlyIfStale: onlyIfStale, loadIcons: self.iconLoader)
             if self.pendingIconRefreshTasks[path]?.id == id {
                 self.pendingIconRefreshTasks[path] = nil
             }
@@ -445,19 +503,25 @@ class LibraryScanState {
     }
 
     /// Re-decodes one app icon and republishes its tile and any folder composites that contain it.
-    /// The optional loader is an internal test seam; production always bypasses the icon cache so
-    /// nested-resource updates are visible even when the bundle root's mtime did not move.
+    /// `onlyIfStale` skips the decode when the cache still matches the bundle (launch path); a
+    /// forced refresh always decodes, bypassing the cache so nested-resource updates are visible
+    /// even when the bundle root's mtime did not move. The loader is an internal test seam.
     func refreshIcon(
         for path: String,
+        onlyIfStale: Bool = false,
         loadIcons: @MainActor ([Application]) async -> [(String, NSImage)] = { apps in
             await IconService.shared.loadMissingIcons(for: apps, force: true)
         }
     ) async {
         guard let app = appPathIndex[path], !app.isFolder else { return }
-        let exists = await Task.detached(priority: .utility) {
-            FileManager.default.fileExists(atPath: path)
+        let appearance = IconAppearance.current
+        // One detached hop for both checks: the existence check guards against a bundle deleted
+        // during the settle delay, which must not be replaced by a generic icon.
+        let needsDecode: Bool = await Task.detached(priority: .utility) { () -> Bool in
+            guard FileManager.default.fileExists(atPath: path) else { return false }
+            return !onlyIfStale || !IconCacheManager.shared.isCachedIconFresh(for: path, appearance: appearance)
         }.value
-        guard exists else { return }
+        guard needsDecode else { return }
         let refreshedIcons = await loadIcons([app])
         guard !Task.isCancelled else { return }
         if !refreshedIcons.isEmpty { applyLoadedIcons(refreshedIcons) }
@@ -762,8 +826,9 @@ class LibraryScanState {
             let hasChanged = allDirs.contains { currentMtimes[$0] != cache.dirMtimes[$0] }
             if !hasChanged && Date().timeIntervalSince(cache.timestamp) < (settings?.refreshInterval ?? ScanMetrics.refreshIntervalDefault) * 2 { return }
         }
-        let result = await Task.detached(priority: .utility) {
-            ApplicationScanner.shared.scanDirectories(directories: allDirs)
+        let (result, freshBundleFileNumbers) = await Task.detached(priority: .utility) {
+            let result = ApplicationScanner.shared.scanDirectories(directories: allDirs)
+            return (result, Self.readBundleFileNumbers(of: result.apps))
         }.value
         let changedExistingAppPaths = reason == .fileSystemEvent
             ? result.apps.compactMap { scannedApp -> String? in
@@ -776,19 +841,23 @@ class LibraryScanState {
             : []
         let observedDirectoryScopes = reason == .fileSystemEvent ? pendingIconRefreshScopes : []
         if reason == .fileSystemEvent { pendingIconRefreshScopes.subtract(observedDirectoryScopes) }
+        // Directory-only FSEvents are ambiguous: they name a folder, not the app that changed. Of
+        // the catalogued apps beneath it, refresh only those whose bundle was swapped for another
+        // (new inode), so replacement detection does not depend on the bundle-root timestamp and
+        // an install next to them costs them nothing. Scopes survive until a watcher-driven scan
+        // consumes them; a scheduled scan may run first.
         let directoryChangedAppPaths = result.apps.compactMap { app -> String? in
-            guard !app.isFolder, appPathIndex[app.path]?.isFolder == false else { return nil }
-            let matchesObservedDirectory = observedDirectoryScopes.contains { scope in
-                [app.path, app.resolvedPath].contains { $0 == scope || $0.hasPrefix(scope + "/") }
-            }
-            return matchesObservedDirectory ? app.path : nil
+            guard !app.isFolder, appPathIndex[app.path]?.isFolder == false,
+                  Self.isUnder(app, anyOf: observedDirectoryScopes) else { return nil }
+            // No baseline (never recorded) or no current reading: cannot rule a replacement out.
+            guard let baseline = bundleFileNumbers[app.path],
+                  let current = freshBundleFileNumbers[app.path] else { return app.path }
+            return baseline == current ? nil : app.path
         }
+        recordBundleFileNumbers(freshBundleFileNumbers, scannedApps: result.apps)
         let targetedIconRefreshPaths = Set(changedExistingAppPaths + directoryChangedAppPaths)
         scanCache = ScanCache(dirMtimes: currentMtimes, timestamp: Date())
 
-        // Directory-only FSEvents are ambiguous: refresh catalogued apps beneath the changed
-        // directory so replacement detection does not depend on the bundle-root timestamp. Keep
-        // those scopes until a watcher-driven scan consumes them; a scheduled scan may run first.
         // A rescan that found exactly what is already shown has nothing to apply. Replacing the
         // catalog anyway rebuilt the index, bumped `dataVersion` (re-evaluating `ContentView.body`)
         // and recomputed the display for no visible change. "Refresh Now" is exempt: it exists to

@@ -523,6 +523,66 @@ final class RefreshCachedIconsTests: XCTestCase {
         XCTAssertEqual(requestedPaths, [targetAppPath], "The scope is consumed once, so a later scan must not refresh again")
     }
 
+    // Regression: a directory-only event names a folder, not an app. An install next to existing
+    // apps, and a bundle replaced in place, used to force-refresh *every* app in that folder (one
+    // install into /Applications re-decoded the whole folder). Only the bundle that was actually
+    // swapped (new inode) may be refreshed, even when it keeps its old mtime.
+    func testDirectoryEventRefreshesOnlyTheReplacedBundleNotItsUnchangedSiblings() async throws {
+        let fileManager = FileManager.default
+        let root = fileManager.temporaryDirectory
+            .appendingPathComponent("RefreshCachedIconsTests-SharedFolder-\(UUID().uuidString)", isDirectory: true)
+        let staging = fileManager.temporaryDirectory
+            .appendingPathComponent("RefreshCachedIconsTests-Staging-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            removeTemporaryDirectory(root)
+            removeTemporaryDirectory(staging)
+        }
+        // Whole seconds, so the replacement can carry exactly the same mtime as the original.
+        let preservedMtime = Date(timeIntervalSince1970: (Date().timeIntervalSince1970 - 86_400).rounded(.down))
+        for name in ["Alpha.app", "Beta.app", "Gamma.app"] {
+            let url = root.appendingPathComponent(name, isDirectory: true)
+            try fileManager.createDirectory(at: url.appendingPathComponent("Contents", isDirectory: true),
+                                            withIntermediateDirectories: true)
+            try fileManager.setAttributes([.modificationDate: preservedMtime], ofItemAtPath: url.path)
+        }
+        try fileManager.createDirectory(at: staging, withIntermediateDirectories: true)
+        library.customDirectories = [root.path]
+        var requestedPaths: [String] = []
+        library.iconLoader = { apps in
+            requestedPaths.append(contentsOf: apps.map(\.path))
+            return []
+        }
+
+        // Catalog the folder and record each bundle's baseline, as launch does.
+        await library.refreshDisplayOrder(reason: .scheduled)
+        let betaPath = root.appendingPathComponent("Beta.app").path
+        XCTAssertNotNil(library.appPathIndex[betaPath], "Precondition: the folder was scanned")
+        XCTAssertEqual(requestedPaths, [], "Precondition: a plain scan forces no refresh")
+
+        // An updater swaps Beta for a new bundle with the same name and mtime...
+        let replacement = staging.appendingPathComponent("Beta.app", isDirectory: true)
+        try fileManager.createDirectory(at: replacement.appendingPathComponent("Contents", isDirectory: true),
+                                        withIntermediateDirectories: true)
+        try fileManager.setAttributes([.modificationDate: preservedMtime], ofItemAtPath: replacement.path)
+        try fileManager.removeItem(atPath: betaPath)
+        try fileManager.moveItem(at: replacement, to: URL(fileURLWithPath: betaPath))
+        // ...and a new app is installed beside them. FSEvents reports only the containing folder.
+        try fileManager.createDirectory(
+            at: root.appendingPathComponent("Delta.app/Contents", isDirectory: true),
+            withIntermediateDirectories: true)
+        let owner = library!
+        let watcher = DirectoryWatcher(
+            onChange: {},
+            onDirectoryChange: { paths in MainActor.assumeIsolated { owner.noteDirectoryChanges(paths) } }
+        )
+        watcher.handleEvents([try XCTUnwrap(DirectoryWatcher.canonicalPath(root.path)) + "/"])
+
+        await library.refreshDisplayOrder(reason: .fileSystemEvent)
+
+        XCTAssertEqual(requestedPaths, [betaPath],
+                       "Only the replaced bundle is re-decoded; unchanged siblings and the new install are not")
+    }
+
     // A forced refresh must purge every appearance variant even if an ordinary load supersedes it
     // before the refresh gets to run.
     func testForcedRefreshPurgesEveryVariantWhenAnOrdinaryLoadSupersedesIt() throws {

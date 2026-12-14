@@ -22,21 +22,6 @@ class AppModel {
     let library = LibraryScanState()
     let navigation = NavigationSelection()
 
-    @ObservationIgnored
-    var launchDismissalDuration: @MainActor () -> UInt64 = {
-        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : LaunchMetrics.dismissFeedbackNanoseconds
-    }
-    @ObservationIgnored
-    var scheduleLaunchDismissal: @MainActor (UInt64, @escaping @MainActor () -> Void) -> Task<Void, Never> = { duration, action in
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: duration)
-            guard !Task.isCancelled else { return }
-            action()
-        }
-    }
-    @ObservationIgnored
-    var dismissLauncher: @MainActor () -> Void = { StatusBarManager.shared.hideWindow() }
-
     init() {
         // Navigation needs displayed apps, categories, and counts for selection logic
         navigation.library = library
@@ -340,12 +325,13 @@ class AppModel {
     func launchAndDismiss(_ app: Application) {
         launchingAppPath = app.path
 
-        let dismissTask = scheduleLaunchDismissal(launchDismissalDuration()) {
+        let dismissTask = LaunchDismissal.schedule(LaunchDismissal.duration(shouldReduceMotion)) {
             self.launchingAppPath = nil
-            self.dismissLauncher()
+            LaunchDismissal.dismiss()
         }
 
-        library.refreshIconTask(for: app.path)
+        // Staleness-gated: nearly free for an unchanged bundle. Keyboard launches do the same.
+        library.refreshIconIfStaleTask(for: app.path)
         ApplicationService.shared.launchApplication(at: app.path, appModel: self) { success in
             guard !success else { return }
             // A launch that fails fast can beat the dismissal — cancel it so the launcher doesn't

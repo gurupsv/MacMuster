@@ -790,14 +790,19 @@ final class AppModelTests: XCTestCase {
             return []
         }
 
+        defer {
+            LaunchDismissal.duration = LaunchDismissal.defaultDuration
+            LaunchDismissal.schedule = LaunchDismissal.defaultScheduler
+            LaunchDismissal.dismiss = LaunchDismissal.defaultDismiss
+        }
         var scheduledDurations: [UInt64] = []
-        appModel.launchDismissalDuration = { 123 }
-        appModel.scheduleLaunchDismissal = { duration, _ in
+        LaunchDismissal.duration = { _ in 123 }
+        LaunchDismissal.schedule = { duration, _ in
             scheduledDurations.append(duration)
             return Task { }
         }
         var dismissalCount = 0
-        appModel.dismissLauncher = { dismissalCount += 1 }
+        LaunchDismissal.dismiss = { dismissalCount += 1 }
 
         appModel.launchAndDismiss(app)
         await fulfillment(of: [iconRefreshRequested], timeout: 2)

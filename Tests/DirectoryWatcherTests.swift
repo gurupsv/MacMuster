@@ -292,4 +292,82 @@ final class DirectoryWatcherTests: XCTestCase {
         XCTAssertEqual(recorder.changedDirectoryBatches.flatMap { $0 }, ["/Applications/Foo.application/Bar"])
         XCTAssertEqual(recorder.fullRescanCount, 1)
     }
+
+    // Only writes that can change the icon may re-decode it. The bundle root, Contents, Info.plist,
+    // Resources and .icns/.car files qualify; MacOS, Frameworks, signatures and app caches do not.
+    func testAffectsAppIconAcceptsOnlyIconRelevantPaths() {
+        let bundle = "/Applications/Foo.app"
+        let relevant = [
+            "/Applications/Foo.app/",
+            "/Applications/Foo.app/Contents/",
+            "/Applications/Foo.app/Contents/Info.plist",
+            "/Applications/Foo.app/Contents/Resources/",
+            "/Applications/Foo.app/Contents/Resources/AppIcon.icns",
+            "/Applications/Foo.app/Contents/Resources/Assets.car",
+        ]
+        let churn = [
+            "/Applications/Foo.app/Contents/MacOS/Foo",
+            "/Applications/Foo.app/Contents/MacOS/",
+            "/Applications/Foo.app/Contents/Frameworks/Sparkle.framework/",
+            "/Applications/Foo.app/Contents/_CodeSignature/CodeResources",
+            "/Applications/Foo.app/Contents/Resources/en.lproj/Localizable.strings",
+            "/Applications/Foo.app/Contents/Resources/cache.db",
+            "/Applications/Foo.app/Contents/Library/Caches/x",
+        ]
+        for path in relevant {
+            XCTAssertTrue(DirectoryWatcher.affectsAppIcon(path, inBundle: bundle), path)
+        }
+        for path in churn {
+            XCTAssertFalse(DirectoryWatcher.affectsAppIcon(path, inBundle: bundle), path)
+        }
+    }
+
+    // An app rewriting its own binaries and caches must cost neither a re-decode nor a rescan.
+    func testIconIrrelevantBundleWritesNeitherRefreshNorRescan() {
+        let recorder = DirectoryWatcherCallbackRecorder()
+        let watcher = DirectoryWatcher(
+            onChange: { recorder.fullRescanCount += 1 },
+            onBundleChange: { recorder.bundlePaths.append($0) }
+        )
+
+        watcher.handleEvents([
+            "/Applications/Foo.app/Contents/MacOS/Foo",
+            "/Applications/Foo.app/Contents/Library/Caches/x",
+        ])
+
+        XCTAssertEqual(recorder.bundlePaths, [])
+        XCTAssertEqual(recorder.fullRescanCount, 0)
+    }
+
+    // An updater's rewrite of icon inputs coalesces to one refresh for the app, with no rescan.
+    func testIconRelevantWritesInOneBatchCoalesceIntoOneRefreshWithoutRescan() {
+        let recorder = DirectoryWatcherCallbackRecorder()
+        let watcher = DirectoryWatcher(
+            onChange: { recorder.fullRescanCount += 1 },
+            onBundleChange: { recorder.bundlePaths.append($0) }
+        )
+
+        watcher.handleEvents([
+            "/Applications/Foo.app/Contents/Info.plist",
+            "/Applications/Foo.app/Contents/Resources/AppIcon.icns",
+        ])
+
+        XCTAssertEqual(recorder.bundlePaths, ["/Applications/Foo.app"])
+        XCTAssertEqual(recorder.fullRescanCount, 0)
+    }
+
+    // The bundle root can mean an install, removal or update: refresh its icon and also rescan,
+    // because the rescan refreshes version metadata and the recently-updated badge.
+    func testBundleRootEventRequestsBothIconRefreshAndRescan() {
+        let recorder = DirectoryWatcherCallbackRecorder()
+        let watcher = DirectoryWatcher(
+            onChange: { recorder.fullRescanCount += 1 },
+            onBundleChange: { recorder.bundlePaths.append($0) }
+        )
+
+        watcher.handleEvents(["/Applications/Foo.app/"])
+
+        XCTAssertEqual(recorder.bundlePaths, ["/Applications/Foo.app"])
+        XCTAssertEqual(recorder.fullRescanCount, 1)
+    }
 }

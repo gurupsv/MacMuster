@@ -278,6 +278,13 @@ nonisolated final class IconCacheManager: @unchecked Sendable {
         return nil
     }
 
+    /// True when a cached icon for this appearance still matches the bundle's current mtime.
+    /// Reuses `cachedIcon`'s validation, so a stale entry is dropped as a side effect. The launch
+    /// path calls this on every launch: a memory hit costs one `stat`, which keeps it near free.
+    func isCachedIconFresh(for appPath: String, appearance: IconAppearance) -> Bool {
+        cachedIcon(for: appPath, appearance: appearance) != nil
+    }
+
     /// Saves an icon to cache along with bundle modification time, and returns the image the caller
     /// should keep.
     ///

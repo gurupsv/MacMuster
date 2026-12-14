@@ -102,15 +102,19 @@ final class DirectoryWatcher {
         queue.sync {}
     }
 
+    /// Routes one FSEvents batch. Icon-relevant writes inside a bundle request a debounced icon
+    /// refresh for that app only; ordinary in-bundle churn is dropped. Changes that land outside
+    /// any bundle, and bundle-root events, still request a full rescan.
     func handleEvents(_ paths: [String]) {
         var shouldRescan = false
         var changedBundles = Set<String>()
         var changedDirectories = Set<String>()
         for path in paths where !Self.isDotfileChurn(path) {
             if let bundlePath = Self.appBundlePath(for: path) {
-                changedBundles.insert(bundlePath)
+                // Writes such as `MacOS/` or an app's own caches cannot change the icon, and a
+                // re-decode per write would cost a decode on every app that writes to itself.
+                if Self.affectsAppIcon(path, inBundle: bundlePath) { changedBundles.insert(bundlePath) }
                 // A path naming the bundle itself can be either an install/removal or an update.
-                // The targeted refresh below is a no-op for an app not yet in the catalog.
                 if !Self.isInsideAppBundle(path) { shouldRescan = true }
             } else if !Self.isInsideAppBundle(path) {
                 shouldRescan = true
@@ -131,6 +135,29 @@ final class DirectoryWatcher {
         let components = (path as NSString).pathComponents.filter { $0 != "/" }
         guard let bundleIndex = components.lastIndex(where: { $0.hasSuffix(".app") }) else { return nil }
         return "/" + components.prefix(bundleIndex + 1).joined(separator: "/")
+    }
+
+    /// True when a change at `path` inside `bundlePath` could alter the app's icon: the bundle root
+    /// (replaced or touched by an updater), `Contents`, `Contents/Info.plist`, `Contents/Resources`,
+    /// or an `.icns`/`.car` file directly in `Contents/Resources`. Everything else (`MacOS`,
+    /// `Frameworks`, `_CodeSignature`, caches an app writes into itself) is churn.
+    static func affectsAppIcon(_ path: String, inBundle bundlePath: String) -> Bool {
+        let bundleDepth = (bundlePath as NSString).pathComponents.filter { $0 != "/" }.count
+        let relative = Array((path as NSString).pathComponents.filter { $0 != "/" }.dropFirst(bundleDepth))
+        switch relative.count {
+        case 0:
+            return true
+        case 1:
+            return relative[0] == "Contents"
+        case 2:
+            return relative[0] == "Contents" && (relative[1] == "Info.plist" || relative[1] == "Resources")
+        case 3:
+            guard relative[0] == "Contents", relative[1] == "Resources" else { return false }
+            let fileExtension = (relative[2] as NSString).pathExtension.lowercased()
+            return fileExtension == "icns" || fileExtension == "car"
+        default:
+            return false
+        }
     }
 
     /// Fully resolves a path, following symlinks in every component.
