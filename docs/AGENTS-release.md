@@ -10,7 +10,7 @@ Root rules live in [`../AGENTS.md`](../AGENTS.md). Agents never cut releases, si
 
 ## Release (humans only)
 
-Bump `version.txt`, push tag `X.Y.Z` matching it; `release.yml` builds and publishes. Signing and notarization are optional: no secrets → ad-hoc-signed, un-notarized `.pkg`; a partial secret set fails the run. Runbook: [`.github/workflows/release.md`](../.github/workflows/release.md).
+Bump `version.txt`, push tag `X.Y.Z` matching it; `release.yml` builds and publishes. A release tag fails closed: without the full signing, notarization and installer secret set the run fails rather than publish an unsigned build. Only a prerelease version (`X.Y.Z-suffix`) may build ad-hoc-signed and un-notarized, and it is published as a GitHub prerelease. A partial secret set always fails. Every `.pkg` gets a build-provenance attestation (`actions/attest-build-provenance`; verify with `gh attestation verify`). Runbook: [`.github/workflows/release.md`](../.github/workflows/release.md).
 
 ## Secrets
 
@@ -18,7 +18,7 @@ Release signing uses GitHub secrets (`P12_BASE64`, `P12_PASSWORD`, `INSTALLER_P1
 
 ## Supply chain
 
-No dependencies (ask first). GitHub Actions are **pinned to full commit SHAs** with the version in a trailing comment; keep them pinned when updating. The agent code the issue-fix workflow runs is not pinned: see below.
+No dependencies (ask first). GitHub Actions are **pinned to full commit SHAs** with the version in a trailing comment; keep them pinned when updating. The agent code the issue-fix workflow runs is not pinned: see below. Its tool installs run in the job that holds the LLM keys: `codegraph` is an exact version installed with `--ignore-scripts` (check `npm view <pkg>@<v> dependencies scripts` and let a release age a week before bumping), and the agent's Python requirements are installed with `--require-hashes` once `AGENT_REPO`'s `requirements.txt` carries `--hash` pins (the step warns until then).
 
 ## Issue-fix agent workflow
 
@@ -33,6 +33,7 @@ No dependencies (ask first). GitHub Actions are **pinned to full commit SHAs** w
 
 **The guard** is bash in the workflow, tested by `tests/test_workflow_guard.py` in the agent repo. Its list is hard-coded; do not move it into a repository variable. It refuses the whole patch (no push, no PR, label `agent:needs-attention`) if the patch touches:
 - `.github/**`, any `*.yml` or `*.yaml`, `Package.swift`, `Package@*.swift`, `Package.resolved` (matched case-insensitively and at any depth), `entitlements.plist`, `version.txt`, `build_*.sh`, `create_app_bundle.sh`, `.gitattributes`, `.gitmodules`, `.githooks/**`, or a path with `..` or a leading `/`;
+- agent instructions and tool config: `AGENTS.md`, `CLAUDE.md`, `AGENTS-*.md` (so `docs/AGENTS-*.md`), `.claude/**`, `.cursor/**`, `.vscode/**`, `.idea/**`, `.envrc`, `.gitignore`, `.mcp.json`. Issue text is attacker-controlled; a patch to these would plant instructions every later agent session follows, or a hook that runs when a maintainer opens the branch. A fix that needs a doc update therefore comes back refused, and a maintainer makes the doc change by hand;
 - a symlink, a binary, a new executable file or a mode change;
 - a file name git has to quote (non-ASCII or special characters).
 

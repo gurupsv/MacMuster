@@ -150,58 +150,58 @@ class StatusBarManager: NSObject {
         NSAlert.showError(String(localized: "Invalid Archive"), String(localized: "The selected file is not a valid MacMuster or Launchie backup."))
     }
 
+    /// Every restore and import goes through the preview, even when no app is missing: applying
+    /// one replaces all folders (and, for a MacMuster backup, every setting) with no undo, so a
+    /// single click on a file must never do that unannounced. The current setup is snapshotted
+    /// before anything is written, and the restore is refused if that snapshot cannot be saved.
     private func restoreMacMusterBackup(_ preview: BackupManager.BackupPreview) {
-        if preview.missingAppPaths.isEmpty {
-            Task { @MainActor in
-                await BackupManager.shared.apply(preview: preview)
-                self.appModel?.reloadAfterRestore()
-                NSAlert.showInfo(String(localized: "Restore Complete"), String(localized: "All data restored successfully."))
-            }
-            return
-        }
-
         let skippedCount = preview.missingAppPaths.count
-
         let previewPanel = RestorePreviewPanel(
             folderCount: preview.folderCount,
             appCount: preview.validAppPaths.count,
             missingCount: skippedCount,
-            missingPaths: Array(preview.missingAppPaths)
+            missingPaths: preview.missingAppPaths.sorted(),
+            changes: BackupManager.shared.restoreChanges(for: preview)
         )
         Task { @MainActor in
-            let result = await previewPanel.runModal()
-            if result == .OK {
-                await BackupManager.shared.apply(preview: preview)
-                self.appModel?.reloadAfterRestore()
-                NSAlert.showInfo(String(localized: "Restore Complete"), String(localized: "Data restored. \(skippedCount) app(s) skipped (no longer on disk)."))
-            }
+            guard await previewPanel.runModal() == .OK,
+                  let snapshot = await self.saveSnapshotOrExplain() else { return }
+            await BackupManager.shared.apply(preview: preview)
+            self.appModel?.reloadAfterRestore()
+            let message = skippedCount == 0
+                ? String(localized: "All data restored. Your previous setup was saved to \(snapshot.path).")
+                : String(localized: "Data restored. \(skippedCount) app(s) skipped (no longer on disk). Your previous setup was saved to \(snapshot.path).")
+            NSAlert.showInfo(String(localized: "Restore Complete"), message)
         }
     }
 
     private func importLaunchieBackup(_ preview: LaunchieImporter.ImportPreview) {
-        if preview.missingPaths.isEmpty {
-            LaunchieImporter.shared.apply(preview: preview)
-            appModel?.reloadAfterRestore()
-            NSAlert.showInfo(String(localized: "Import Complete"), String(localized: "Folders imported from Launchie successfully."))
-            return
-        }
-
         let skippedCount = preview.missingCount
-
         let previewPanel = RestorePreviewPanel(
             folderCount: preview.folderCount,
             appCount: preview.appCount,
             missingCount: skippedCount,
-            missingPaths: preview.missingPaths
+            missingPaths: preview.missingPaths,
+            changes: [.folders]
         )
         Task { @MainActor in
-            let result = await previewPanel.runModal()
-            if result == .OK {
-                LaunchieImporter.shared.apply(preview: preview)
-                self.appModel?.reloadAfterRestore()
-                NSAlert.showInfo(String(localized: "Import Complete"), String(localized: "Folders imported. \(skippedCount) app(s) skipped (no longer on disk)."))
-            }
+            guard await previewPanel.runModal() == .OK,
+                  let snapshot = await self.saveSnapshotOrExplain() else { return }
+            LaunchieImporter.shared.apply(preview: preview)
+            self.appModel?.reloadAfterRestore()
+            let message = skippedCount == 0
+                ? String(localized: "Folders imported from Launchie. Your previous setup was saved to \(snapshot.path).")
+                : String(localized: "Folders imported. \(skippedCount) app(s) skipped (no longer on disk). Your previous setup was saved to \(snapshot.path).")
+            NSAlert.showInfo(String(localized: "Import Complete"), message)
         }
+    }
+
+    /// Saves the pre-restore snapshot, or tells the user why nothing was restored.
+    private func saveSnapshotOrExplain() async -> URL? {
+        if let snapshot = await BackupManager.shared.savePreRestoreSnapshot() { return snapshot }
+        NSAlert.showError(String(localized: "Couldn't Save Current Setup"),
+                          String(localized: "MacMuster could not save a copy of your current setup, so nothing was restored."))
+        return nil
     }
 
     @objc func checkForUpdates() {

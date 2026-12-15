@@ -319,6 +319,24 @@ enum ImportLimits {
     /// Icon pack files (a PNG plus its `.meta` per app and appearance).
     static let maxIconPackEntries = 20_000
     static let maxIconPackBytes = 256 * 1_048_576
+    /// Largest side, in pixels, a cached or restored icon PNG may claim. Real entries are
+    /// `IconMetrics.iconRasterPixelSizePx` (200); the headroom covers a scale-factor difference
+    /// while bounding what one hostile header can make ImageIO allocate (1024² × 4 B = 4 MB).
+    static let maxIconPixelSize = 1_024
+    /// Largest `.meta` sidecar a restore writes. A real one is ~150 bytes of JSON.
+    static let maxIconMetaBytes = 4_096
+}
+
+// MARK: - Backup Metrics
+
+enum BackupMetrics {
+    /// Pre-restore snapshots kept in Application Support. Each is a few KB (no icon pack), so
+    /// ten costs nothing and still reaches back past several restores in a row.
+    static let maxPreRestoreSnapshots = 10
+    /// Missing-app paths the restore preview lists before summarizing the rest. The list comes
+    /// from the file, which may name up to `ImportLimits.maxAppPaths` (50,000); one row each hung
+    /// the panel. Fifty fit the scroll area a few times over, which is all anyone reads.
+    static let maxListedMissingPaths = 50
 }
 
 // MARK: - Wizard Metrics

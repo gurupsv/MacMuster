@@ -130,4 +130,27 @@ final class CustomDirectoryValidationTests: XCTestCase {
         }
         library.cleanupTimerAndObservers()
     }
+
+    // MARK: - L4: broad roots under another name
+
+    func testFirmlinkAliasesOfBroadRootsAreRejected() {
+        for alias in ["/System/Volumes/Data/Users", "/System/Volumes/Data/Library",
+                      "/system/volumes/data/users", "/private/var", "/private/tmp", "/private/etc"] {
+            XCTAssertFalse(ApplicationScanner.isValidCustomDirectory(alias), alias)
+        }
+    }
+
+    func testBroadRootReachedThroughASymlinkedAncestorIsRejected() throws {
+        // Like `/Volumes/Macintosh HD/Users`: the ancestor is a link to "/", so this is `/Users`.
+        let rootLink = root.appendingPathComponent("disk-root")
+        try FileManager.default.createSymbolicLink(atPath: rootLink.path, withDestinationPath: "/")
+        XCTAssertTrue(ApplicationScanner.isTooBroadToScan(rootLink.appendingPathComponent("Users").path))
+        XCTAssertFalse(ApplicationScanner.isValidCustomDirectory(rootLink.appendingPathComponent("Users").path))
+    }
+
+    func testSpecificFoldersUnderAliasesAreStillAccepted() {
+        XCTAssertFalse(ApplicationScanner.isTooBroadToScan("/System/Volumes/Data/Applications/Tools"))
+        XCTAssertFalse(ApplicationScanner.isTooBroadToScan(root.path),
+            "A temp folder under /var/folders must not be mistaken for /var itself")
+    }
 }

@@ -4,13 +4,18 @@ This document describes how to cut a release. The actual build, signing,
 notarization, packaging, and GitHub Release publication are automated by
 `.github/workflows/release.yml` — the manual steps below are the human parts.
 
-## One-time setup (CI signing secrets, optional)
+## One-time setup (CI signing secrets)
 
-Signing is optional. With no secrets the workflow publishes an ad-hoc-signed,
-un-notarized `.pkg` (users get a Gatekeeper warning). Set `P12_BASE64` +
-`P12_PASSWORD` to sign, and also `APPLE_ID` + `APPLE_TEAM_ID` +
-`APP_SPECIFIC_PASSWORD` to notarize; both need a paid Apple Developer Program
+A release tag (`X.Y.Z`) needs **all** the secrets below: the app is signed and
+notarized and the `.pkg` is signed, or the run fails. It never publishes an
+unsigned release that users would have to strip Gatekeeper's quarantine to open.
+Only a prerelease version (`X.Y.Z-suffix`, in both `version.txt` and the tag)
+may build without them; it publishes an ad-hoc-signed, un-notarized test build
+marked as a GitHub prerelease. All of this needs a paid Apple Developer Program
 membership. A partial set fails the run.
+
+Every published `.pkg` carries a signed build-provenance attestation. Check a
+download with `gh attestation verify MacMuster-X.Y.Z.pkg --repo gurupsv/MacMuster`.
 
 Configure these as repository secrets under **Settings → Secrets and
 variables → Actions**:

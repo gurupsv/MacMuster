@@ -69,6 +69,7 @@ final class LaunchieImporter {
         }
 
         var missing: [String] = []
+        var seenMissing = Set<String>()
         var folders: [AppFolder] = []
 
         for source in archive.folders.folders {
@@ -76,7 +77,8 @@ final class LaunchieImporter {
             for path in source.apps {
                 if Self.appExists(at: path) {
                     validApps.append(path)
-                } else {
+                } else if seenMissing.insert(path).inserted {
+                    // An app filed in several folders is one missing app, not several.
                     missing.append(path)
                 }
             }

@@ -25,7 +25,8 @@ name: Agent - fix issue
 #     GitHub token is only present in the step that fetches the issue,
 #   * the job that can write (publish) never executes anything the agent produced: a hard-coded guard refuses any
 #     patch that touches protected paths (.github/**, *.yml, Swift package manifests, build scripts, entitlements,
-#     version.txt), adds symlinks, binaries, executables or mode changes, or uses quoted file names. Only then does it
+#     version.txt, agent instructions (AGENTS*.md, CLAUDE.md), and tool config (.claude/, .vscode/, .envrc, .mcp.json …)),
+#     adds symlinks, binaries, executables or mode changes, or uses quoted file names. Only then does it
 #     apply the patch, push a fresh fix/ branch, open a PR and post neutralized text. The list is not configurable on purpose.
 #   * the LLM and Langfuse keys exist only in the run-agent step's environment, and the agent's shell and git calls run
 #     with an allowlisted environment (see the note on that step). Still use dedicated, spend-capped keys.
@@ -134,8 +135,16 @@ jobs:
         with:
           python-version: "3.12"
 
+      # The requirements file lives in AGENT_REPO. Keep it fully pinned with hashes there: pip then
+      # verifies every artifact. Without hashes this installs whatever the index serves today.
       - name: Install the agent
-        run: pip install -r "$AGENT_HOME/requirements.txt"
+        run: |
+          if grep -q -- '--hash=' "$AGENT_HOME/requirements.txt"; then
+            pip install --require-hashes -r "$AGENT_HOME/requirements.txt"
+          else
+            echo "::warning::$AGENT_HOME/requirements.txt has no --hash pins; dependencies are not integrity-checked."
+            pip install -r "$AGENT_HOME/requirements.txt"
+          fi
 
       # Optional: gives the agents the code-graph tools (README 10.4). If the install fails the
       # agents run without them (grep / read_file), so it must never fail the job.
@@ -150,7 +159,12 @@ jobs:
       - name: Install codegraph
         if: steps.node.outcome == 'success'
         continue-on-error: true
-        run: npm install -g @colbymchenry/codegraph@1.6.7
+        # Exact version, and 1.6.7 has no dependencies beyond its exact-pinned platform binaries, so
+        # nothing resolves fresh. It has no install scripts either: --ignore-scripts costs nothing and
+        # keeps a future bump from running code at install time in the job that holds the LLM keys.
+        # When bumping, check `npm view @colbymchenry/codegraph@<v> dependencies scripts` and let a
+        # new release age a week before adopting it.
+        run: npm install -g --ignore-scripts --no-audit --no-fund @colbymchenry/codegraph@1.6.7
 
       - name: Fetch the issue (the only step that receives a GitHub token)
         env:
@@ -271,6 +285,12 @@ jobs:
               Package.swift|Package@*.swift|Package.resolved|*/Package.swift|*/Package@*.swift|*/Package.resolved) return 0 ;;
               build_*.sh|*/build_*.sh|create_app_bundle.sh|*/create_app_bundle.sh) return 0 ;;
               .gitattributes|.gitmodules|.githooks/*|/*|..|*/..|../*|*/../*) return 0 ;;
+              # Agent instructions and editor/tool config. Issue text is attacker-controlled; a patch
+              # here would plant instructions every later agent session follows, or a hook/task that
+              # runs when a maintainer opens the branch.
+              AGENTS.md|*/AGENTS.md|CLAUDE.md|*/CLAUDE.md|AGENTS-*.md|*/AGENTS-*.md) return 0 ;;
+              .claude/*|*/.claude/*|.cursor/*|*/.cursor/*|.vscode/*|*/.vscode/*|.idea/*|*/.idea/*) return 0 ;;
+              .envrc|*/.envrc|.gitignore|*/.gitignore|.mcp.json|*/.mcp.json) return 0 ;;
             esac
             return 1
           }

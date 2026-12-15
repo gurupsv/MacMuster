@@ -7,7 +7,7 @@ Sources/MacMuster/Services/
 ├── ApplicationScanner.swift     # Scanning + custom-dir validation (nonisolated, Sendable)
 ├── ApplicationService.swift     # App launching (async NSWorkspace.openApplication only, via injectable `opener`)
 ├── ApplicationSorter.swift      # Sort options, drag reorder, drop zones (pure functions)
-├── BackupManager.swift          # Backup container + checksum, icon-pack whitelist, async I/O
+├── BackupManager.swift          # Backup container + checksum, icon-pack whitelist + PNG check, pre-restore snapshot, restore disclosure, async I/O
 ├── RestorePreviewPanel.swift    # Restore-preview modal
 ├── LaunchieImporter.swift       # Import from the Launchie export format
 ├── FolderStore.swift            # Folder CRUD

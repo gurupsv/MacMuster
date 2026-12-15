@@ -271,10 +271,12 @@ final class BackupIntegrityTests: XCTestCase {
         }
 
         let goodKey = validIconKey()
+        // A real PNG: restore now also refuses bitmaps that are not plausible PNGs (M1).
+        let goodPNG = makeTestPNG()
         let hostileIcons = BackupManager.IconPack(entries: [
             "../../../macmuster-sec1-escape.txt": Data("pwned".utf8),
             "../macmuster-sec1-escape.txt": Data("pwned".utf8),
-            goodKey: Data([0xAB, 0xCD]),
+            goodKey: goodPNG,
         ])
         let preview = BackupManager.BackupPreview(
             archive: makeArchive(icons: hostileIcons),
@@ -294,7 +296,7 @@ final class BackupIntegrityTests: XCTestCase {
         let restored = cacheDir.appendingPathComponent(goodKey)
         XCTAssertTrue(FileManager.default.fileExists(atPath: restored.path),
             "A valid icon key should still be restored when hostile keys are present")
-        XCTAssertEqual(try? Data(contentsOf: restored), Data([0xAB, 0xCD]), "Valid icon data should be written intact")
+        XCTAssertEqual(try? Data(contentsOf: restored), goodPNG, "Valid icon data should be written intact")
         try? FileManager.default.removeItem(at: restored)
     }
 

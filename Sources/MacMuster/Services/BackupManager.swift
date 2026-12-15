@@ -214,6 +214,14 @@ final class BackupManager {
 
         guard panel.runModal() == .OK, let url = panel.url else { return .cancelled }
 
+        let archive = await currentArchive(includingIcons: true)
+        return await Self.write(archive, to: url) ? .saved(url) : .failed
+    }
+
+    /// The live library state as an archive. Preference reads run here on the main actor; the icon
+    /// pack (every cached bitmap and sidecar) is read off it. A pre-restore snapshot leaves the
+    /// icons out: they are regenerated from the bundles, and they are ~25 MB of the file.
+    func currentArchive(includingIcons: Bool) async -> BackupArchive {
         let folders = FolderStore.shared.folders
         let customOrder = PreferencesStore.shared.loadCustomOrder() ?? [:]
         let hiddenAppPaths = PreferencesStore.shared.loadHiddenApps() ?? Set<String>()
@@ -257,9 +265,11 @@ final class BackupManager {
         let recentlyUpdatedPaths = PreferencesStore.shared.loadRecentlyUpdatedPaths() ?? [:]
 
         // Icon pack — read PNGs from disk cache and encode as base64 Data
-        let iconEntries = await Task.detached(priority: .userInitiated) { Self.readIconPack() }.value
+        let iconEntries = includingIcons
+            ? await Task.detached(priority: .userInitiated) { Self.readIconPack() }.value
+            : [:]
 
-        let archive = BackupArchive(
+        return BackupArchive(
             schemaVersion: 2,
             checksum: "", // legacy field; integrity lives on the BackupFile container
             appFolders: folders,
@@ -301,16 +311,96 @@ final class BackupManager {
             recentlyUpdatedPaths: recentlyUpdatedPaths,
             icons: IconPack(entries: iconEntries)
         )
+    }
 
-        let written = await Task.detached(priority: .userInitiated) { () -> Bool in
+    /// Encodes and writes `archive` off the main actor. False when either step fails.
+    nonisolated static func write(_ archive: BackupArchive, to url: URL) async -> Bool {
+        await Task.detached(priority: .userInitiated) { () -> Bool in
             do {
-                try Self.encodeArchive(archive).write(to: url)
+                try encodeArchive(archive).write(to: url, options: .atomic)
                 return true
             } catch {
                 return false
             }
         }.value
-        return written ? .saved(url) : .failed
+    }
+
+    // MARK: - Pre-Restore Snapshot
+
+    /// Where pre-restore snapshots go: `~/Library/Application Support/MacMuster/Pre-Restore Backups`.
+    nonisolated static var preRestoreSnapshotDirectory: URL? {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("MacMuster/Pre-Restore Backups", isDirectory: true)
+    }
+
+    nonisolated static let preRestoreSnapshotPrefix = "MacMuster-PreRestore-"
+
+    /// Saves the current setup before a restore or import replaces it, and returns where. A restore
+    /// overwrites every folder and setting with no undo, so callers must not apply one when this
+    /// returns nil: refusing the restore is the safe failure, losing the user's setup is not.
+    func savePreRestoreSnapshot() async -> URL? {
+        guard let directory = Self.preRestoreSnapshotDirectory else { return nil }
+        let archive = await currentArchive(includingIcons: false)
+        return await Task.detached(priority: .userInitiated) {
+            Self.writeSnapshot(archive, in: directory, at: Date(), keeping: BackupMetrics.maxPreRestoreSnapshots)
+        }.value
+    }
+
+    /// Writes `archive` as a timestamped backup file in `directory`, then deletes the oldest
+    /// snapshots beyond `keeping`. The file is an ordinary backup, restorable from the menu.
+    /// Split out with its inputs explicit so tests can drive it against a temporary directory.
+    nonisolated static func writeSnapshot(_ archive: BackupArchive, in directory: URL, at date: Date, keeping: Int) -> URL? {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(identifier: "UTC")
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        // The timestamp sorts by name; the suffix keeps two snapshots in one second apart.
+        let name = preRestoreSnapshotPrefix + formatter.string(from: date) + "-"
+            + UUID().uuidString.prefix(8) + ".json"
+        let url = directory.appendingPathComponent(name, isDirectory: false)
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try encodeArchive(archive).write(to: url, options: .atomic)
+        } catch {
+            return nil
+        }
+        pruneSnapshots(in: directory, keeping: keeping)
+        return url
+    }
+
+    nonisolated private static func pruneSnapshots(in directory: URL, keeping: Int) {
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return }
+        let snapshots = names
+            .filter { $0.hasPrefix(preRestoreSnapshotPrefix) && $0.hasSuffix(".json") }
+            .sorted()
+        for name in snapshots.dropLast(max(keeping, 1)) {
+            try? FileManager.default.removeItem(at: directory.appendingPathComponent(name, isDirectory: false))
+        }
+    }
+
+    // MARK: - Restore Disclosure
+
+    /// What applying `preview` replaces or adds, for the restore preview. Reads the live settings
+    /// so it only names scan folders the restore would newly add. (A restore never turns the hot
+    /// corner or hotkey on, so neither needs disclosing.)
+    func restoreChanges(for preview: BackupPreview) -> [RestorePreviewChange] {
+        Self.restoreChanges(
+            for: preview.archive,
+            currentCustomDirectories: PreferencesStore.shared.loadCustomDirectories() ?? []
+        )
+    }
+
+    nonisolated static func restoreChanges(
+        for archive: BackupArchive,
+        currentCustomDirectories: [String]
+    ) -> [RestorePreviewChange] {
+        var changes: [RestorePreviewChange] = [.folders, .hiddenApps, .settings]
+        if !archive.icons.entries.isEmpty { changes.append(.icons) }
+        let added = archive.customDirectories.filter {
+            ApplicationScanner.isValidCustomDirectory($0) && !currentCustomDirectories.contains($0)
+        }
+        if !added.isEmpty { changes.append(.addsScanFolders(added)) }
+        return changes
     }
 
     // MARK: - Encoding / Decoding
@@ -409,9 +499,6 @@ final class BackupManager {
         // "/" and pass (it exists, is a directory) while turning every scan into a full-disk crawl.
         let validCustomDirectories = archive.customDirectories.filter { ApplicationScanner.isValidCustomDirectory($0) }
 
-        // Clean up folders before applying restored data
-        FolderStore.shared.folders.removeAll()
-
         // Recreate folders — remove missing app paths from each folder's membership.
         //
         // Copy the decoded folder and edit the one field that changes, rather than building a
@@ -422,20 +509,21 @@ final class BackupManager {
         // should read as the state that was backed up.
         // Sanitize the untrusted archive first: a `smartCategoryKey` that isn't a known category is
         // dropped (the folder is kept) before it can reach the live stores.
-        for folder in SmartFolderCategory.sanitizedFolders(archive.appFolders) {
-            var cleanedFolder = folder
-            cleanedFolder.appPaths = folder.appPaths.filter { preview.validAppPaths.contains($0) }
-            FolderStore.shared.folders.append(cleanedFolder)
-        }
+        //
+        // Built in full and assigned once: `FolderStore.folders` encodes the whole list into
+        // UserDefaults on every change, and the old `removeAll()` + per-folder `append` paid that
+        // N+1 times (critical rule 5).
+        let restored = Self.restoredFolders(archive, validAppPaths: preview.validAppPaths)
+        FolderStore.shared.folders = restored.folders
 
         // Restore settings to PreferencesStore
-        PreferencesStore.shared.saveCustomOrder(archive.customOrder)
+        PreferencesStore.shared.saveCustomOrder(restored.customOrder)
         PreferencesStore.shared.saveHiddenApps(archive.hiddenAppPaths)
         PreferencesStore.shared.saveSortOption(archive.sortOption)
         PreferencesStore.shared.saveIconSize(archive.iconSize)
         PreferencesStore.shared.saveShowFoldersFirst(archive.showFoldersFirst)
         PreferencesStore.shared.saveRefreshInterval(archive.refreshInterval)
-        PreferencesStore.shared.saveCurrentFolderId(archive.currentFolderId)
+        PreferencesStore.shared.saveCurrentFolderId(restored.currentFolderId)
         PreferencesStore.shared.saveCustomDirectories(validCustomDirectories)
 
         // Glow settings
@@ -486,10 +574,14 @@ final class BackupManager {
             }
             if archive.globalHotkeyEnabled == false { PreferencesStore.shared.saveGlobalHotkeyEnabled(false) }
         }
-        if let enabled = archive.hotCornerEnabled { PreferencesStore.shared.saveHotCornerEnabled(enabled) }
-        if let raw = archive.hotCorner, let corner = HotCorner(rawValue: raw) {
+        // Same rule as the hotkey (SEC-8): the hot corner is a global pointer monitor, so a file may
+        // turn it off but never on, and a corner that is already live keeps the position the user
+        // chose. A disabled one takes the archived position, inert until the user enables it.
+        if !PreferencesStore.shared.loadHotCornerEnabled(),
+           let raw = archive.hotCorner, let corner = HotCorner(rawValue: raw) {
             PreferencesStore.shared.saveHotCorner(corner.rawValue)
         }
+        if archive.hotCornerEnabled == false { PreferencesStore.shared.saveHotCornerEnabled(false) }
 
         // Schema v2: restore the recently-updated badge state. The mtime baseline is restored
         // verbatim so the next scan measures deltas against the backed-up baseline rather than
@@ -502,6 +594,32 @@ final class BackupManager {
         // Restore icon cache — write PNGs from archive to disk cache
         let icons = archive.icons
         await Task.detached(priority: .userInitiated) { Self.restoreIconPack(from: icons) }.value
+    }
+
+    /// The archive's folders sanitized for the live stores, with the grid order and open folder
+    /// following any folder the sanitizer re-keyed. `sanitizedFolders` gives a malformed or
+    /// duplicate folder id a new UUID; a folder's grid slot is stored under its id, so without
+    /// the remap a re-keyed folder silently lost its position (the Launchie importer already did
+    /// this). Missing apps are dropped from each folder; timestamps are kept as archived.
+    nonisolated static func restoredFolders(
+        _ archive: BackupArchive, validAppPaths: Set<String>
+    ) -> (folders: [AppFolder], customOrder: [String: Int], currentFolderId: String?) {
+        let sanitized = SmartFolderCategory.sanitizedFolders(archive.appFolders)
+        let idMap = Dictionary(zip(archive.appFolders.map(\.id), sanitized.map(\.id)),
+                               uniquingKeysWith: { first, _ in first })
+        let folders = sanitized.map { folder in
+            var cleaned = folder
+            cleaned.appPaths = folder.appPaths.filter { validAppPaths.contains($0) }
+            return cleaned
+        }
+        var customOrder: [String: Int] = [:]
+        for (key, position) in archive.customOrder {
+            // App paths start with "/" and folder ids never do; a crafted folder id shaped like an
+            // app path must not drag that app's slot along with it.
+            customOrder[key.hasPrefix("/") ? key : (idMap[key] ?? key)] = position
+        }
+        let currentFolderId = archive.currentFolderId.map { idMap[$0] ?? $0 }
+        return (folders, customOrder, currentFolderId)
     }
 
     // MARK: - Private
@@ -538,6 +656,18 @@ final class BackupManager {
     nonisolated static func isValidIconPackKey(_ name: String) -> Bool {
         guard name.hasSuffix(iconMetaSuffix) else { return isValidIconCacheKey(name) }
         return isValidIconCacheKey(String(name.dropLast(iconMetaSuffix.count)))
+    }
+
+    /// Whether an icon-pack entry may be written into the cache: a valid key, and contents the
+    /// cache itself could have produced. A bitmap must be a plausibly sized PNG — the checksum
+    /// is unkeyed, so a crafted backup could otherwise ship any image format to ImageIO. A
+    /// sidecar only has to be small; it is decoded as a fixed `Codable` shape on read.
+    nonisolated static func isRestorableIconPackEntry(key: String, data: Data) -> Bool {
+        guard isValidIconPackKey(key) else { return false }
+        if key.hasSuffix(iconMetaSuffix) {
+            return !data.isEmpty && data.count <= ImportLimits.maxIconMetaBytes
+        }
+        return IconCacheManager.isPlausibleCachePNG(data)
     }
 
     /// Reads the on-disk icon cache into pack entries. Internal rather than private so a test can
@@ -597,8 +727,9 @@ final class BackupManager {
         for (key, imageData) in iconPack.entries {
             guard written < ImportLimits.maxIconPackEntries,
                   writtenBytes + imageData.count <= ImportLimits.maxIconPackBytes else { break }
-            // The key comes from an untrusted file and is about to become a write path.
-            guard isValidIconPackKey(key) else { continue }
+            // The key comes from an untrusted file and is about to become a write path, and the
+            // bytes are about to reach ImageIO; both are checked before anything is written.
+            guard isRestorableIconPackEntry(key: key, data: imageData) else { continue }
 
             let iconURL = cacheDir.appendingPathComponent(key, isDirectory: false)
 

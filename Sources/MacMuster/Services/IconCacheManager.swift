@@ -251,7 +251,12 @@ nonisolated final class IconCacheManager: @unchecked Sendable {
         // Load the cached icon image from PNG
         do {
             let imageData = try Data(contentsOf: iconURL)
-            guard let source = CGImageSourceCreateWithData(imageData as CFData, nil),
+            // The cache only ever writes PNG, but a restored backup can put any bytes here. Without
+            // the shape check and the type pin, ImageIO would sniff and parse whatever format the
+            // bytes claim to be, in an unsandboxed process.
+            guard Self.isPlausibleCachePNG(imageData),
+                  let source = CGImageSourceCreateWithData(imageData as CFData, Self.pngSourceOptions),
+                  CGImageSourceGetType(source) as String? == UTType.png.identifier,
                   let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
                 // Corrupt PNG: drop it, or every session re-reads and fails to decode it.
                 deleteCache(for: appPath, appearance: appearance)
@@ -375,6 +380,31 @@ nonisolated final class IconCacheManager: @unchecked Sendable {
         } catch {
             // Silent failure — cache write is not critical
         }
+    }
+
+    nonisolated private static var pngSourceOptions: CFDictionary {
+        [kCGImageSourceTypeIdentifierHint: UTType.png.identifier] as CFDictionary
+    }
+
+    nonisolated private static let pngSignature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+
+    /// Whether `data` starts like a PNG the cache could have written: the PNG signature, an IHDR
+    /// chunk first, and a width and height in `1...maxPixelSize`.
+    ///
+    /// Read by hand from the first 24 bytes rather than through ImageIO: the point is to refuse
+    /// untrusted bytes (a restored icon pack) before any image parser sees them, and to bound the
+    /// size a header can make the decoder allocate.
+    nonisolated static func isPlausibleCachePNG(_ data: Data, maxPixelSize: Int = ImportLimits.maxIconPixelSize) -> Bool {
+        let header = [UInt8](data.prefix(24))
+        guard header.count == 24,
+              Array(header[0..<8]) == pngSignature,
+              Array(header[12..<16]) == Array("IHDR".utf8) else { return false }
+        func bigEndian(_ range: Range<Int>) -> Int {
+            header[range].reduce(0) { ($0 << 8) | Int($1) }
+        }
+        let width = bigEndian(16..<20)
+        let height = bigEndian(20..<24)
+        return (1...maxPixelSize).contains(width) && (1...maxPixelSize).contains(height)
     }
 
     nonisolated private static func pngData(for image: CGImage) -> Data? {
