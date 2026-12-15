@@ -7,7 +7,7 @@ Sources/MacMuster/Services/
 ├── ApplicationScanner.swift     # Scanning + custom-dir validation (nonisolated, Sendable)
 ├── ApplicationService.swift     # App launching (async NSWorkspace.openApplication only, via injectable `opener`)
 ├── ApplicationSorter.swift      # Sort options, drag reorder, drop zones (pure functions)
-├── BackupManager.swift          # Backup container + checksum, icon-pack whitelist, async I/O
+├── BackupManager.swift          # Backup container + checksum, icon-pack whitelist + PNG check, pre-restore snapshot, restore disclosure, async I/O
 ├── RestorePreviewPanel.swift    # Restore-preview modal
 ├── LaunchieImporter.swift       # Import from the Launchie export format
 ├── FolderStore.swift            # Folder CRUD
@@ -17,7 +17,7 @@ Sources/MacMuster/Services/
 ├── ActivationManager.swift      # Global hotkey + hot corner; `HotCorner`, `HotkeyFormatter`
 ├── RecentAppsTracker.swift / RecentlyUpdatedTracker.swift / RunningAppTracker.swift
 ├── UpdateChecker.swift          # Opt-in release check (the only network code) — see Security & privacy contract
-├── DirectoryWatcher.swift       # FSEvents install/remove detection + per-bundle rewrite signals (see platform-hacks item 10)
+├── DirectoryWatcher.swift       # FSEvents install/remove detection; icon-relevant in-bundle writes (`affectsAppIcon`) → debounced forced icon refresh, other in-bundle churn dropped (`handleEvents`). Directory-only events become scopes (`noteDirectoryChanges`); a watcher-driven rescan force-refreshes only catalogued apps under a scope whose bundle inode changed since the recorded baseline (`bundleFileNumbers`), never their unchanged siblings. Launch refresh is separate and staleness-gated (`LibraryScanState.refreshIconIfStaleTask`). Lifetime: the stream retains a `CallbackTarget` holding the watcher weakly, so a late callback never touches a freed watcher; `stop()` drains the queue except when called on it (from a callback), and `deinit` queues teardown instead of draining, since the last release can happen on the watcher's own queue
 ├── SmartFolderCatalog.swift     # 9 predefined categories (displayName + rawValue) + `sanitizedFolders` untrusted-input guard
 ├── SmartFolderAssigner.swift    # pure 3-tier classifier → `SmartFolderPlan` (bundle ID → vendor → name)
 ├── BundleInfoReader.swift       # off-main `Info.plist` → `BundleInfo` (size-capped, fails soft)

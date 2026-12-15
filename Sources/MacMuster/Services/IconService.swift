@@ -138,15 +138,26 @@ final class IconService {
         return image
     }
     
-    func loadMissingIcons(for displayOrder: [Application], force: Bool = false) async -> [(String, NSImage)] {
+    func loadMissingIcons(
+        for displayOrder: [Application],
+        force: Bool = false,
+        decodeIcon: @escaping @Sendable (String, Int, IconAppearance) -> NSImage = { path, size, appearance in
+            IconService.rasterize(path, pixelSize: size, appearance: appearance)
+        }
+    ) async -> [(String, NSImage)] {
         let missingPaths = displayOrder.compactMap { app in
             (force || app.icon == nil) ? app.path : nil
         }
         guard !missingPaths.isEmpty else { return [] }
 
-        // Resolve the appearance here, on the main actor, and hand the value to each task.
-        // The decode itself runs on the cooperative pool, which must not touch `NSApp`.
         let appearance = IconAppearance.current
+        let cache = IconCacheManager.shared
+        let loadIDs = await Task.detached(priority: .utility) {
+            Dictionary(
+                missingPaths.map { ($0, cache.beginIconLoad(for: $0, force: force)) },
+                uniquingKeysWith: { _, newest in newest }
+            )
+        }.value
 
         // Each icon loads from cache (instant) or decodes+downscales (background).
         // Fan the batch out across the cooperative thread pool instead of one at a time — but
@@ -157,24 +168,35 @@ final class IconService {
         // while keeping far more parallelism than a serial load, so first-launch icon fill
         // stays fast (see IconServicePerformanceTests).
         let inFlightLimit = min(IconMetrics.maxConcurrentIconDecodes, missingPaths.count)
-        return await withTaskGroup(of: (String, NSImage).self) { group in
+        return await withTaskGroup(of: (String, NSImage?).self) { group in
             var iterator = missingPaths.makeIterator()
             func enqueue(_ count: Int) {
                 for _ in 0..<count {
-                    guard let path = iterator.next() else { return }
+                    guard let path = iterator.next(), let loadID = loadIDs[path] else { return }
                     group.addTask(priority: .userInitiated) {
-                        (path, Self.loadOrDecodeIcon(path, appearance: appearance))
+                        (path, Self.loadOrDecodeIcon(
+                            path,
+                            appearance: appearance,
+                            force: force,
+                            loadID: loadID,
+                            decodeIcon: decodeIcon
+                        ))
                     }
                 }
             }
             enqueue(inFlightLimit)
             var results: [(String, NSImage)] = []
             results.reserveCapacity(missingPaths.count)
-            while let pair = await group.next() {
-                results.append(pair)
-                enqueue(1) // top up one per completion so in-flight never exceeds the cap
+            while let (path, icon) = await group.next() {
+                if let icon { results.append((path, icon)) }
+                enqueue(1)
             }
-            return results
+            // Re-check at the end, not only on arrival: a result validated early can be superseded
+            // while the batch waits for slower decodes, and the caller publishes what is returned.
+            return results.filter { path, _ in
+                guard let loadID = loadIDs[path] else { return false }
+                return cache.isCurrentIconLoad(loadID, for: path)
+            }
         }
     }
 
@@ -182,16 +204,30 @@ final class IconService {
     ///
     /// Runs on the cooperative pool, so the appearance arrives as a parameter rather than being
     /// read from `NSApp` — and the same value keys the lookup, the draw, and the store.
-    nonisolated private static func loadOrDecodeIcon(_ path: String, appearance: IconAppearance) -> NSImage {
-        if let cached = IconCacheManager.shared.cachedIcon(for: path, appearance: appearance) {
-            return cached
+    nonisolated private static func loadOrDecodeIcon(
+        _ path: String,
+        appearance: IconAppearance,
+        force: Bool,
+        loadID: UUID,
+        decodeIcon: @Sendable (String, Int, IconAppearance) -> NSImage
+    ) -> NSImage? {
+        let cache = IconCacheManager.shared
+        defer { cache.finishIconLoad(loadID, for: path) }
+        guard cache.isCurrentIconLoad(loadID, for: path) else { return nil }
+        // A forced load already purged the variants when it began (`beginIconLoad`), so it skips
+        // the cache read and decodes.
+        if !force,
+           let cached = cache.cachedIcon(for: path, appearance: appearance, loadID: loadID) {
+            return cache.isCurrentIconLoad(loadID, for: path) ? cached : nil
         }
 
         // Read before rasterizing so the cache entry is stamped with the version actually drawn.
-        let mtimeBeforeRaster = IconCacheManager.shared.currentBundleModificationTime(for: path)
-        let icon = Self.rasterize(path, pixelSize: IconMetrics.iconRasterPixelSizePx, appearance: appearance)
+        let mtimeBeforeRaster = cache.currentBundleModificationTime(for: path)
+        let icon = decodeIcon(path, IconMetrics.iconRasterPixelSizePx, appearance)
+        // Publication re-checks currency and cancellation under the cache's lock, so a load
+        // cancelled or superseded after this point publishes nothing.
         // Keep what the cache hands back (PNG-backed, decoded lazily), not the rasterized bitmap.
-        return IconCacheManager.shared.cacheIcon(icon, for: path, appearance: appearance, bundleMtime: mtimeBeforeRaster)
+        return cache.cacheIcon(icon, for: path, appearance: appearance, bundleMtime: mtimeBeforeRaster, loadID: loadID)
     }
     
     func updateIconsInPlace(for displayOrder: [Application], with loadedIcons: [(String, NSImage)]) -> [Application] {

@@ -1,6 +1,51 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "and %lld more" : {
+      "extractionState" : "manual"
+    },
+    "This is a link to %@ in %@, not an app in /Applications or /System/Applications — verify this app's source." : {
+      "extractionState" : "manual"
+    },
+    "Applying this will:" : {
+      "extractionState" : "manual"
+    },
+    "Your current setup is saved first, so you can restore it later." : {
+      "extractionState" : "manual"
+    },
+    "Replace all folders and the app order" : {
+      "extractionState" : "manual"
+    },
+    "Replace the list of hidden apps" : {
+      "extractionState" : "manual"
+    },
+    "Replace appearance and behavior settings" : {
+      "extractionState" : "manual"
+    },
+    "Replace cached app icons" : {
+      "extractionState" : "manual"
+    },
+    "Add folders to scan for apps:" : {
+      "extractionState" : "manual"
+    },
+    "All data restored. Your previous setup was saved to %@." : {
+      "extractionState" : "manual"
+    },
+    "Data restored. %lld app(s) skipped (no longer on disk). Your previous setup was saved to %@." : {
+      "extractionState" : "manual"
+    },
+    "Folders imported from Launchie. Your previous setup was saved to %@." : {
+      "extractionState" : "manual"
+    },
+    "Folders imported. %lld app(s) skipped (no longer on disk). Your previous setup was saved to %@." : {
+      "extractionState" : "manual"
+    },
+    "Couldn't Save Current Setup" : {
+      "extractionState" : "manual"
+    },
+    "MacMuster could not save a copy of your current setup, so nothing was restored." : {
+      "extractionState" : "manual"
+    },
     "OK" : {
       "extractionState" : "manual"
     },
@@ -499,9 +544,6 @@
     "Restore Complete" : {
       "extractionState" : "manual"
     },
-    "All data restored successfully." : {
-      "extractionState" : "manual"
-    },
     "MacMuster" : {
       "extractionState" : "manual"
     },
@@ -700,9 +742,6 @@
     "Backup saved to:\n%@" : {
       "extractionState" : "manual"
     },
-    "Data restored. %lld app(s) skipped (no longer on disk)." : {
-      "extractionState" : "manual"
-    },
     "Could not launch %@." : {
       "extractionState" : "manual"
     },
@@ -797,9 +836,6 @@
       "extractionState" : "manual"
     },
     "Fade apps at scroll edges" : {
-      "extractionState" : "manual"
-    },
-    "Folders imported from Launchie successfully." : {
       "extractionState" : "manual"
     },
     "Glass Style" : {

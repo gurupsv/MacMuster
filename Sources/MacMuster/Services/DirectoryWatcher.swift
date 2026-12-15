@@ -18,14 +18,40 @@ final class DirectoryWatcher {
 
     private var stream: FSEventStreamRef?
     private let queue = DispatchQueue(label: "com.macmuster.directory-watcher", qos: .utility)
-    private let onChange: () -> Void
+    /// Marks `queue`, so teardown can tell it is running on it (from a callback, or from `deinit`
+    /// when a callback held the last reference) and must not wait on it.
+    private static let queueKey = DispatchSpecificKey<Bool>()
 
-    init(onChange: @escaping () -> Void) {
+    /// What the stream's context points at. The stream retains it (the context's retain/release
+    /// callbacks), so the pointer a callback receives is valid for as long as the stream exists —
+    /// not merely for as long as the watcher does. It holds the watcher weakly, so the stream
+    /// never keeps the watcher alive: a callback after the watcher is gone finds nil and does
+    /// nothing, where the old unretained `self` pointer would have been dangling.
+    private final class CallbackTarget {
+        weak var watcher: DirectoryWatcher?
+        init(_ watcher: DirectoryWatcher) { self.watcher = watcher }
+    }
+    private let onChange: () -> Void
+    private let onBundleChange: (String) -> Void
+    private let onDirectoryChange: ([String]) -> Void
+
+    init(
+        onChange: @escaping () -> Void,
+        onBundleChange: @escaping (String) -> Void = { _ in },
+        onDirectoryChange: @escaping ([String]) -> Void = { _ in }
+    ) {
         self.onChange = onChange
+        self.onBundleChange = onBundleChange
+        self.onDirectoryChange = onDirectoryChange
+        queue.setSpecific(key: Self.queueKey, value: true)
     }
 
+    /// Not `stop()`. The last reference can be dropped on `queue` itself — a callback's own
+    /// temporary reference outliving its owner's — and `stop()`'s drain would then wait on the
+    /// queue it is running on, which libdispatch traps on. Teardown is queued behind any callback
+    /// instead; the stream's target already reads nil, so nothing is delivered meanwhile.
     deinit {
-        stop()
+        if let stream { Self.tearDown(stream, on: queue) }
     }
 
     /// Starts watching `paths`, replacing any previous subscription. Passing an empty array
@@ -38,11 +64,23 @@ final class DirectoryWatcher {
             .compactMap(Self.canonicalPath)
         guard !existing.isEmpty else { return }
 
+        // `FSEventStreamCreate` retains `info` through `retain` and releases it with the stream.
+        // Our own +1 keeps the target alive until then (a bare temporary is freed before the
+        // stream ever sees it); it is given up once the stream holds its own reference.
+        let target = Unmanaged.passRetained(CallbackTarget(self))
+        defer { target.release() }
         var context = FSEventStreamContext(
             version: 0,
-            info: Unmanaged.passUnretained(self).toOpaque(),
-            retain: nil,
-            release: nil,
+            info: target.toOpaque(),
+            retain: { info in
+                guard let info else { return nil }
+                _ = Unmanaged<CallbackTarget>.fromOpaque(info).retain()
+                return info
+            },
+            release: { info in
+                guard let info else { return }
+                Unmanaged<CallbackTarget>.fromOpaque(info).release()
+            },
             copyDescription: nil
         )
 
@@ -51,7 +89,8 @@ final class DirectoryWatcher {
         // silently yields no paths at all rather than failing outright.
         let callback: FSEventStreamCallback = { _, info, _, eventPaths, _, _ in
             guard let info else { return }
-            let watcher = Unmanaged<DirectoryWatcher>.fromOpaque(info).takeUnretainedValue()
+            let target = Unmanaged<CallbackTarget>.fromOpaque(info).takeUnretainedValue()
+            guard let watcher = target.watcher else { return }
             let paths = unsafeBitCast(eventPaths, to: NSArray.self) as? [String] ?? []
             watcher.handleEvents(paths)
         }
@@ -79,24 +118,95 @@ final class DirectoryWatcher {
 
     func stop() {
         guard let stream else { return }
+        self.stream = nil
+
+        // Called from inside one of this watcher's own callbacks (an `onChange` that stops the
+        // watcher): that callback is the only one in flight, and waiting for it from within it
+        // would deadlock, so tear down once it returns.
+        if DispatchQueue.getSpecific(key: Self.queueKey) == true {
+            Self.tearDown(stream, on: queue)
+            return
+        }
+
         FSEventStreamStop(stream)
         FSEventStreamInvalidate(stream)
         FSEventStreamRelease(stream)
-        self.stream = nil
 
-        // `info` in the stream context is an unretained pointer to `self`. Invalidate stops any
-        // *new* callback from being scheduled, but one already dispatched to `queue` can still be
-        // mid-flight; without this drain, a caller that nils its reference to us right after
-        // `stop()` returns (see `LibraryScanState.cleanupTimerAndObservers`) can free `self` while
-        // that callback is still dereferencing the pointer. `queue` is serial and the callback
-        // itself runs on `queue`, so an empty sync block here only returns once anything already
-        // running or queued ahead of it — including that callback — has finished.
+        // Invalidate stops any *new* callback from being scheduled, but one already dispatched to
+        // `queue` can still be mid-flight. Memory safety no longer depends on waiting for it (the
+        // context retains its own target), but callers do: after `stop()` returns, no callback of
+        // this watcher is running or will run. `queue` is serial and the callback runs on it, so
+        // an empty sync block returns only once anything already queued — including that
+        // callback — has finished.
         queue.sync {}
     }
 
-    private func handleEvents(_ paths: [String]) {
-        guard paths.contains(where: { !Self.isInsideAppBundle($0) && !Self.isDotfileChurn($0) }) else { return }
-        onChange()
+    /// Routes one FSEvents batch. Icon-relevant writes inside a bundle request a debounced icon
+    /// refresh for that app only; ordinary in-bundle churn is dropped. Changes that land outside
+    /// any bundle, and bundle-root events, still request a full rescan.
+    /// Stops and releases `stream` on `queue`, after anything already queued there.
+    private static func tearDown(_ stream: FSEventStreamRef, on queue: DispatchQueue) {
+        nonisolated(unsafe) let stream = stream
+        queue.async {
+            FSEventStreamStop(stream)
+            FSEventStreamInvalidate(stream)
+            FSEventStreamRelease(stream)
+        }
+    }
+
+    func handleEvents(_ paths: [String]) {
+        var shouldRescan = false
+        var changedBundles = Set<String>()
+        var changedDirectories = Set<String>()
+        for path in paths where !Self.isDotfileChurn(path) {
+            if let bundlePath = Self.appBundlePath(for: path) {
+                // Writes such as `MacOS/` or an app's own caches cannot change the icon, and a
+                // re-decode per write would cost a decode on every app that writes to itself.
+                if Self.affectsAppIcon(path, inBundle: bundlePath) { changedBundles.insert(bundlePath) }
+                // A path naming the bundle itself can be either an install/removal or an update.
+                if !Self.isInsideAppBundle(path) { shouldRescan = true }
+            } else if !Self.isInsideAppBundle(path) {
+                shouldRescan = true
+                changedDirectories.insert((path as NSString).standardizingPath)
+            }
+        }
+
+        for bundlePath in changedBundles { onBundleChange(bundlePath) }
+        if !changedDirectories.isEmpty { onDirectoryChange(Array(changedDirectories)) }
+        if shouldRescan { onChange() }
+    }
+
+    /// Returns the innermost app bundle containing `path`, including `path` itself when it names
+    /// a bundle. FSEvents reports canonical paths, so callers can reconcile this with scanned app
+    /// paths without relying on a bundle root's modification time (nested resources may change
+    /// without touching that root).
+    static func appBundlePath(for path: String) -> String? {
+        let components = (path as NSString).pathComponents.filter { $0 != "/" }
+        guard let bundleIndex = components.lastIndex(where: { $0.hasSuffix(".app") }) else { return nil }
+        return "/" + components.prefix(bundleIndex + 1).joined(separator: "/")
+    }
+
+    /// True when a change at `path` inside `bundlePath` could alter the app's icon: the bundle root
+    /// (replaced or touched by an updater), `Contents`, `Contents/Info.plist`, `Contents/Resources`,
+    /// or an `.icns`/`.car` file directly in `Contents/Resources`. Everything else (`MacOS`,
+    /// `Frameworks`, `_CodeSignature`, caches an app writes into itself) is churn.
+    static func affectsAppIcon(_ path: String, inBundle bundlePath: String) -> Bool {
+        let bundleDepth = (bundlePath as NSString).pathComponents.filter { $0 != "/" }.count
+        let relative = Array((path as NSString).pathComponents.filter { $0 != "/" }.dropFirst(bundleDepth))
+        switch relative.count {
+        case 0:
+            return true
+        case 1:
+            return relative[0] == "Contents"
+        case 2:
+            return relative[0] == "Contents" && (relative[1] == "Info.plist" || relative[1] == "Resources")
+        case 3:
+            guard relative[0] == "Contents", relative[1] == "Resources" else { return false }
+            let fileExtension = (relative[2] as NSString).pathExtension.lowercased()
+            return fileExtension == "icns" || fileExtension == "car"
+        default:
+            return false
+        }
     }
 
     /// Fully resolves a path, following symlinks in every component.

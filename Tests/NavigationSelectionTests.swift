@@ -377,4 +377,54 @@ final class NavigationSelectionTests: XCTestCase {
 
         XCTAssertTrue((0..<6).contains(navigation.selectedAppIndex), "Selection must not run past the last app")
     }
+
+    // A keyboard launch must request only its selected app's icon refresh without reaching LaunchServices.
+    func testLaunchSelectedAppRequestsTargetedIconRefreshAndOpensSelectedURL() async {
+        let bundleURL = makeTemporaryBundleDirectory()
+        defer { removeTemporaryBundleDirectory(bundleURL) }
+
+        let app = Application(id: bundleURL.path, name: "Temporary App", path: bundleURL.path,
+                             icon: nil, installationDate: Date(), isFolder: false, containedApps: nil)
+        library.setApplications([app])
+        navigation.selectedAppIndex = 0
+
+        let originalOpener = ApplicationService.shared.opener
+        defer { ApplicationService.shared.opener = originalOpener }
+        var openedURLs: [URL] = []
+        ApplicationService.shared.opener = { url, _, _ in openedURLs.append(url) }
+
+        let refreshCompleted = expectation(description: "targeted icon refresh completed")
+        var loadedPaths: [String] = []
+        library.iconLoader = { apps in
+            loadedPaths = apps.map(\.path)
+            refreshCompleted.fulfill()
+            return []
+        }
+
+        let result = navigation.launchSelectedApp()
+        await fulfillment(of: [refreshCompleted], timeout: 2)
+
+        XCTAssertTrue(result, "launchSelectedApp should return true for valid selection")
+        XCTAssertEqual(openedURLs, [bundleURL], "The opener should receive the selected app URL")
+        XCTAssertEqual(loadedPaths, [app.path], "Only the selected app should be refreshed")
+    }
+
+    private func makeTemporaryBundleDirectory() -> URL {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("NavigationSelection-\(UUID().uuidString).app", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        } catch {
+            XCTFail("Could not create temporary app bundle directory: \(error)")
+        }
+        return url
+    }
+
+    private func removeTemporaryBundleDirectory(_ url: URL) {
+        do {
+            try FileManager.default.removeItem(at: url)
+        } catch {
+            XCTFail("Could not remove temporary app bundle directory: \(error)")
+        }
+    }
 }
