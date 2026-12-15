@@ -382,7 +382,10 @@ final class IconServiceFunctionalTests: XCTestCase {
         }
         defer { resumeDecode.signal() }
 
-        let enteredWait = Task.detached { Self.waitForSignal(decodeEntered) }
+        // Waits off the main actor (the decoder signals from a background queue). The closure
+        // calls a file-level helper: referring to `Self` from a detached closure in this
+        // @MainActor class crashed the Swift 6.3 region-isolation checker in CI.
+        let enteredWait = Task.detached { waitForDecodeSignal(decodeEntered) }
         let decoderStarted = await enteredWait.value
         XCTAssertEqual(decoderStarted, .success,
             "The injected decoder should start before cancellation")
@@ -407,8 +410,11 @@ final class IconServiceFunctionalTests: XCTestCase {
         return image
     }
 
-    nonisolated private static func waitForSignal(_ semaphore: DispatchSemaphore) -> DispatchTimeoutResult {
-        semaphore.wait(timeout: .now() + 5)
-    }
+}
 
+/// Blocks for up to 5 s on `semaphore`. A free function, not a static on the test class: called
+/// as `Self.…` from a detached closure it crashed Swift 6.3's region-isolation checker.
+/// Synchronous because `DispatchSemaphore.wait` is unavailable from async contexts.
+private func waitForDecodeSignal(_ semaphore: DispatchSemaphore) -> DispatchTimeoutResult {
+    semaphore.wait(timeout: .now() + 5)
 }
