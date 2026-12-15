@@ -436,6 +436,31 @@ class LibraryScanState {
         }
     }
 
+    /// Re-decodes the icons of apps whose bundle modification time moved since `previousMtimes`.
+    ///
+    /// An app updated in place keeps its path and its name, so a rescan whose only difference is
+    /// that bundle's mtime preserves the icon already decoded
+    /// (`applicationsPreservingLoadedIcons`), and `loadMissingIcons` only ever fills in *missing*
+    /// icons. The old raster therefore stayed on screen until the six-hourly `refreshCachedIcons`
+    /// sweep came round. Updating an app routinely ships a new icon, so the rescan that noticed
+    /// the update is the moment to re-decode it.
+    ///
+    /// Only the changed bundles are touched. The re-decode still goes through
+    /// `IconCacheManager.cachedIcon`, which validates both cache layers against the bundle's
+    /// current mtime before serving anything, so this cannot resurrect a stale entry; `force`
+    /// keeps it from short-circuiting on the stale icon the app is still carrying.
+    private func refreshIconsForUpdatedBundles(comparedTo previousMtimes: [String: Date]) async {
+        let updatedApps = displayOrder.filter { app in
+            guard !app.isFolder, let previous = previousMtimes[app.path] else { return false }
+            // Second-granularity, matching `IconCacheManager.datesEqualIgnoringSubsecond`: a
+            // subsecond blip the cache reads as "unchanged" must not trigger a re-decode.
+            return Int(previous.timeIntervalSince1970) != Int(app.installationDate.timeIntervalSince1970)
+        }
+        guard !updatedApps.isEmpty else { return }
+        let icons = await IconService.shared.loadMissingIcons(for: updatedApps, force: true)
+        if !icons.isEmpty { applyLoadedIcons(icons) }
+    }
+
     /// Lands a batch of decoded icons without disturbing anything else.
     ///
     /// Only icons changed, so only icons are touched: the index entries for the batch are patched
@@ -632,6 +657,12 @@ class LibraryScanState {
         guard !isScanning else { return }
         isScanning = true
         defer { isScanning = false }
+        // Bundle mtimes of the catalog currently on screen, captured before the scan below
+        // replaces it. A bundle whose mtime moved is the signal that the app was updated, and an
+        // update can carry a new icon (see `refreshIconsForUpdatedBundles`).
+        let displayedMtimes: [String: Date] = Dictionary(
+            displayOrder.filter { !$0.isFolder }.map { ($0.path, $0.installationDate) },
+            uniquingKeysWith: { first, _ in first })
         let allDirs = currentScanDirectories
         var currentMtimes: [String: Date] = [:]
         for dir in allDirs {
@@ -677,6 +708,9 @@ class LibraryScanState {
         dataVersion += 1
         self.updateFilteredApps()
         await self.loadMissingIcons()
+        if !reason.rebuildsIcons {
+            await refreshIconsForUpdatedBundles(comparedTo: displayedMtimes)
+        }
         self.updateRecentApps()
         updateRecentlyUpdatedBadges()
     }
