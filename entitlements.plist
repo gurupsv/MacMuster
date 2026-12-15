@@ -2,14 +2,17 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<!-- Start at Login (SMAppService) requires this entitlement -->
-	<key>com.apple.security.device.user-data</key>
-	<true/>
-
-	<!-- Accessibility permissions — the app monitors keyboard events and reads mouse location for overlay window behavior -->
-	<key>com.apple.security.accessibility</key>
-	<true/>
-
-	<!-- No network access needed — pure local menu-bar app -->
-	<!-- No file system access beyond standard user domain (defaults, caches) --></dict>
+	<!--
+	Deliberately empty. The app needs no entitlement for what it does:
+	  - Start at Login uses SMAppService, which needs none.
+	  - The global shortcut (Carbon RegisterEventHotKey) and the hot corner (a global mouseMoved
+	    monitor) need neither an entitlement nor the Accessibility permission.
+	  - The app is NOT sandboxed (no com.apple.security.app-sandbox), so entitlements grant or
+	    restrict nothing about files or the network here. The only network use is the opt-in
+	    update check (UpdateChecker); see the security contract in AGENTS.md.
+	The two keys that used to be here (com.apple.security.device.user-data and
+	com.apple.security.accessibility) are not real entitlements and had no effect.
+	Hardened runtime is applied by the signing scripts (the codesign runtime option).
+	-->
+</dict>
 </plist>

@@ -10,11 +10,11 @@ Root rules live in [`../AGENTS.md`](../AGENTS.md). Agents never cut releases, si
 
 ## Release (humans only)
 
-Bump `version.txt`, push tag `X.Y.Z` matching it; `release.yml` builds and publishes. A release tag fails closed: without the full signing, notarization and installer secret set the run fails rather than publish an unsigned build. Only a prerelease version (`X.Y.Z-suffix`) may build ad-hoc-signed and un-notarized, and it is published as a GitHub prerelease. A partial secret set always fails. Every `.pkg` gets a build-provenance attestation (`actions/attest-build-provenance`; verify with `gh attestation verify`). Runbook: [`.github/workflows/release.md`](../.github/workflows/release.md).
+Bump `version.txt`, push tag `X.Y.Z` matching it; `release.yml` builds and publishes. A release tag fails closed: without the full signing, notarization and installer secret set the run fails rather than publish an unsigned build. Only a prerelease version (`X.Y.Z-suffix`) may build ad-hoc-signed and un-notarized, and it is published as a GitHub prerelease. A partial secret set always fails. Every `.pkg` gets a build-provenance attestation (`actions/attest-build-provenance`; verify with `gh attestation verify`). The workflow is two jobs: `build` (read-only token, `release` environment, signing secrets, newest non-beta Xcode, keychain deleted afterwards) and `publish` (write token, attestation and release only; it runs no repository code). Keep the write token out of any job that runs build scripts. Runbook: [`.github/workflows/release.md`](../.github/workflows/release.md).
 
 ## Secrets
 
-Release signing uses GitHub secrets (`P12_BASE64`, `P12_PASSWORD`, `INSTALLER_P12_BASE64`, `INSTALLER_P12_PASSWORD`, `APPLE_ID`, `APPLE_TEAM_ID`, `APP_SPECIFIC_PASSWORD`) and local env vars (`DEVELOPER_ID`, `NOTARY_PROFILE`). Never print, log, commit, or pass them to other tools. `*.p12`, `*.cer`, `*.key`, and `.env*` files are git-ignored — keep it that way. The issue-fix agent workflow has its own secrets and variables, listed under *Issue-fix agent workflow* below.
+Release signing uses GitHub secrets — kept as environment secrets of the reviewer-gated `release` environment (`P12_BASE64`, `P12_PASSWORD`, `INSTALLER_P12_BASE64`, `INSTALLER_P12_PASSWORD`, `APPLE_ID`, `APPLE_TEAM_ID`, `APP_SPECIFIC_PASSWORD`) and local env vars (`DEVELOPER_ID`, `NOTARY_PROFILE`). Never print, log, commit, or pass them to other tools. `*.p12`, `*.cer`, `*.key`, and `.env*` files are git-ignored — keep it that way. The issue-fix agent workflow has its own secrets and variables, listed under *Issue-fix agent workflow* below.
 
 ## Supply chain
 

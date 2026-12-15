@@ -566,13 +566,6 @@ nonisolated final class IconCacheManager: @unchecked Sendable {
         return digest.hexString
     }
 
-    /// Invalidates a stale theme variant when a forced refresh rebuilds the current one.
-    func invalidateOtherAppearanceVariants(for appPath: String, keeping appearance: IconAppearance) {
-        for variant in IconAppearance.allCases where variant != appearance {
-            deleteCache(for: appPath, appearance: variant)
-        }
-    }
-
     /// Deletes every cached appearance variant for an app — used when the app itself is gone.
     private func deleteCacheAllAppearances(for appPath: String) {
         for appearance in IconAppearance.allCases {

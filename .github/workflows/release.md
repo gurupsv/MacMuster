@@ -17,8 +17,19 @@ membership. A partial set fails the run.
 Every published `.pkg` carries a signed build-provenance attestation. Check a
 download with `gh attestation verify MacMuster-X.Y.Z.pkg --repo gurupsv/MacMuster`.
 
-Configure these as repository secrets under **Settings → Secrets and
-variables → Actions**:
+The build job runs in a GitHub environment named `release`. Create it under
+**Settings → Environments**, add yourself as a **required reviewer**, limit its
+deployment tags to `[0-9]*`, and store the secrets below as **environment
+secrets** there. Then a pushed tag waits for your approval before anything can
+read the signing keys. (Until you do, GitHub creates `release` unprotected on
+the first run, and repository secrets still work — the release just isn't gated.)
+
+The workflow has two jobs. `build` has a read-only token and the signing secrets;
+it uploads the `.pkg`. `publish` has the write token, runs no repository code,
+and only attests and publishes that `.pkg`. The build selects the newest
+**release** Xcode on the runner and fails if only betas are installed.
+
+The secrets:
 
 | Secret                  | Description                                                                 |
 |-------------------------|-----------------------------------------------------------------------------|

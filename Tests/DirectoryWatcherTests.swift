@@ -370,4 +370,106 @@ final class DirectoryWatcherTests: XCTestCase {
         XCTAssertEqual(recorder.bundlePaths, ["/Applications/Foo.app"])
         XCTAssertEqual(recorder.fullRescanCount, 1)
     }
+
+    // MARK: - Teardown from the watcher's own queue (L11)
+
+    private func installBundle(named name: String) throws {
+        let mkdir = Process()
+        mkdir.executableURL = URL(fileURLWithPath: "/bin/mkdir")
+        mkdir.arguments = ["-p", tempDir.appendingPathComponent("\(name).app/Contents").path]
+        try mkdir.run()
+        mkdir.waitUntilExit()
+    }
+
+    private final class WatcherHolder: @unchecked Sendable {
+        var watcher: DirectoryWatcher?
+    }
+
+    /// `stop()` used to drain its queue with `queue.sync {}` unconditionally. Called from inside
+    /// the watcher's own callback, that is a sync onto the current queue, which libdispatch traps
+    /// on — this test crashed the test process before the fix.
+    func testStopFromInsideItsOwnCallbackDoesNotTrap() throws {
+        let stopped = expectation(description: "callback stopped its own watcher and returned")
+        stopped.assertForOverFulfill = false
+        let holder = WatcherHolder()
+        holder.watcher = DirectoryWatcher {
+            holder.watcher?.stop()
+            stopped.fulfill()
+        }
+        holder.watcher?.start(paths: [tempDir.path])
+        defer { holder.watcher?.stop() }
+
+        Thread.sleep(forTimeInterval: 0.3)
+        try installBundle(named: "StopsItself")
+        wait(for: [stopped], timeout: 10)
+    }
+
+    /// The owner drops its reference while a callback is running, without calling `stop()`. The
+    /// callback's own reference is then the last one, so `deinit` runs on the watcher's queue;
+    /// its old `stop()` call waited on that same queue. It must instead finish cleanly, and the
+    /// stream it leaves behind must not call back into a freed watcher.
+    func testReleasingTheWatcherDuringACallbackIsSafe() throws {
+        let callbackStarted = expectation(description: "callback started")
+        let callbackFinished = expectation(description: "callback finished")
+        callbackStarted.assertForOverFulfill = false
+        callbackFinished.assertForOverFulfill = false
+        let holder = WatcherHolder()
+        holder.watcher = DirectoryWatcher {
+            callbackStarted.fulfill()
+            Thread.sleep(forTimeInterval: 0.3)
+            callbackFinished.fulfill()
+        }
+        holder.watcher?.start(paths: [tempDir.path])
+
+        Thread.sleep(forTimeInterval: 0.3)
+        try installBundle(named: "OwnerLetsGo")
+        wait(for: [callbackStarted], timeout: 10)
+
+        weak var released = holder.watcher
+        holder.watcher = nil
+        wait(for: [callbackFinished], timeout: 10)
+
+        // Another event after the watcher is gone reaches a nil target, not freed memory.
+        try installBundle(named: "AfterRelease")
+        Thread.sleep(forTimeInterval: 1.0)
+        XCTAssertNil(released, "Nothing — the stream included — should keep the watcher alive")
+    }
+
+    /// The owner drops an idle watcher without calling `stop()`. Before L11 the stream's context
+    /// held an unretained pointer to the watcher, so an event arriving after that went through
+    /// a dangling pointer. Now the watcher must be freed, and a later event must not reach its
+    /// closure.
+    func testWatcherDroppedWithoutStopIsFreedAndHearsNothingAfterwards() throws {
+        let heard = expectation(description: "a freed watcher's closure ran")
+        heard.isInverted = true
+        let holder = WatcherHolder()
+        holder.watcher = DirectoryWatcher { heard.fulfill() }
+        holder.watcher?.start(paths: [tempDir.path])
+        weak var released = holder.watcher
+
+        holder.watcher = nil
+        XCTAssertNil(released, "The stream must not keep the watcher alive")
+
+        try installBundle(named: "AfterOwnerLeft")
+        wait(for: [heard], timeout: 2)
+    }
+
+    /// `start()` on a running watcher replaces its stream. The old stream must be gone: an
+    /// event reaches the closure once, not once per stream ever started.
+    func testRestartingKeepsExactlyOneStream() throws {
+        let fired = expectation(description: "one callback per event batch")
+        fired.expectedFulfillmentCount = 1
+        fired.assertForOverFulfill = true
+        let watcher = DirectoryWatcher { fired.fulfill() }
+        watcher.start(paths: [tempDir.path])
+        watcher.start(paths: [tempDir.path])
+        watcher.start(paths: [tempDir.path])
+        defer { watcher.stop() }
+
+        Thread.sleep(forTimeInterval: 0.3)
+        try installBundle(named: "Restarted")
+        wait(for: [fired], timeout: 10)
+        // Give a leaked second or third stream time to over-fulfill.
+        Thread.sleep(forTimeInterval: 1.0)
+    }
 }
