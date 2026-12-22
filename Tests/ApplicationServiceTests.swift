@@ -4,12 +4,21 @@ import XCTest
 @MainActor
 final class ApplicationServiceTests: XCTestCase {
 
+    /// Paths handed to the stubbed opener. No test here may launch a real app.
+    private var openedPaths: [String] = []
+
     override func setUp() async throws {
+        openedPaths = []
+        ApplicationService.shared.opener = { [weak self] url, completion in
+            self?.openedPaths.append(url.path)
+            completion(nil, nil)
+        }
         clearAllUserDefaultsState()
         RecentAppsTracker.shared.clearHistory()
     }
 
     override func tearDown() async throws {
+        ApplicationService.shared.opener = ApplicationService.defaultOpener
         clearAllUserDefaultsState()
         RecentAppsTracker.shared.clearHistory()
     }
@@ -56,7 +65,7 @@ final class ApplicationServiceTests: XCTestCase {
         let service = ApplicationService.shared
         let appModel = AppModel()
 
-        // Finder is always running on macOS
+        // Finder's bundle always exists, so it passes the `fileExists` guard
         let app = Application(id: "/System/Library/CoreServices/Finder.app", name: "Finder", path: "/System/Library/CoreServices/Finder.app", icon: nil, installationDate: Date(), isFolder: false, containedApps: nil, bundleDescription: nil)
         appModel.setApplications([app])
 
@@ -69,9 +78,10 @@ final class ApplicationServiceTests: XCTestCase {
 
         // Wait for completion handler
         try await waitUntil { completedSuccessfully }
-        // Finder should launch successfully and be recorded
+        // A successful launch is recorded
         XCTAssertTrue(completedSuccessfully)
         XCTAssertTrue(appModel.isRecentApp(app.path))
+        XCTAssertEqual(openedPaths, [app.path])
     }
 
     func testLaunchApplicationWithMissingPathDoesNotRecord() async throws {
@@ -128,6 +138,7 @@ final class ApplicationServiceTests: XCTestCase {
         // No recording without appModel, even for Finder
         XCTAssertTrue(completedSuccessfully)
         XCTAssertFalse(appModel.isRecentApp(app.path))
+        XCTAssertEqual(openedPaths, [app.path])
     }
 
     // MARK: - Already Running App Activation
@@ -137,7 +148,6 @@ final class ApplicationServiceTests: XCTestCase {
 
         var finderCompleted = false
         var finderSuccess = false
-        // Finder is always running on macOS
         service.launchApplication(at: "/System/Library/CoreServices/Finder.app", appModel: nil) { success in
             finderCompleted = true
             finderSuccess = success
@@ -147,6 +157,7 @@ final class ApplicationServiceTests: XCTestCase {
         try await waitUntil { finderCompleted }
         XCTAssertTrue(finderCompleted)
         XCTAssertTrue(finderSuccess)
+        XCTAssertEqual(openedPaths, ["/System/Library/CoreServices/Finder.app"])
     }
 
     // MARK: - Minimized App Unhide (Regression)
@@ -154,7 +165,6 @@ final class ApplicationServiceTests: XCTestCase {
     func testRunningAppIsUnhiddenOnLaunch() async throws {
         let service = ApplicationService.shared
 
-        // Finder is always running — verify it activates successfully
         // The unhide happens inside the completion handler
         var finderSuccess = false
         service.launchApplication(at: "/System/Library/CoreServices/Finder.app", appModel: nil) { success in
@@ -163,6 +173,7 @@ final class ApplicationServiceTests: XCTestCase {
 
         try await waitUntil { finderSuccess }
         XCTAssertTrue(finderSuccess)
+        XCTAssertEqual(openedPaths, ["/System/Library/CoreServices/Finder.app"])
     }
 
     // MARK: - Path Validation
