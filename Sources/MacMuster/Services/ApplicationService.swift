@@ -11,6 +11,10 @@ class ApplicationService {
 
     /// Production behaviour: `NSWorkspace.openApplication`, which really launches the app.
     static let defaultOpener: Opener = { url, completion in
+        guard SystemUIGuard.allows("launch of \(url.path)") else {
+            completion(nil, CocoaError(.userCancelled))
+            return
+        }
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = true
         NSWorkspace.shared.openApplication(at: url, configuration: configuration, completionHandler: completion)

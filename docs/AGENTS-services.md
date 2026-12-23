@@ -26,6 +26,7 @@ Sources/MacMuster/Services/
 ├── DragAutoScroll.swift         # pure velocity/clamp curve for scrolling the grid while dragging near its top/bottom
 ├── ScrollEdgeEffect.swift       # row fade/shrink/blur near scroll edges (pure curve + modifier)
 ├── SmartFoldersAnimation.swift  # pure "apps grouping" motion math + CPU/thermal/reduce-motion gate
+├── SystemUIGuard.swift          # Traps a debug test run before it can raise system UI (modals, panels, real launches)
 └── AlertHelper.swift            # NSAlert.showError/showInfo via injectable AlertPresenter.handler (tests record, never show)
 ```
 

@@ -212,7 +212,8 @@ final class BackupManager {
         panel.title = String(localized: "Export MacMuster Backup")
         panel.nameFieldStringValue = "MacMuster-Backup.json"
 
-        guard panel.runModal() == .OK, let url = panel.url else { return .cancelled }
+        guard SystemUIGuard.allows("backup save panel"),
+              panel.runModal() == .OK, let url = panel.url else { return .cancelled }
 
         let folders = FolderStore.shared.folders
         let customOrder = PreferencesStore.shared.loadCustomOrder() ?? [:]

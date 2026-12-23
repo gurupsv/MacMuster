@@ -205,13 +205,12 @@ final class UpdateChecker {
     }
 
     private func present(_ release: Release) {
-        let alert = NSAlert()
-        alert.messageText = String(localized: "MacMuster \(release.version) is available")
-        alert.informativeText = String(localized: "You're running \(currentVersion ?? ""). Open the release page to download the update.")
-        alert.alertStyle = .informational
-        alert.addButton(withTitle: String(localized: "View Release"))
-        alert.addButton(withTitle: String(localized: "Later"))
-        if alert.runModal() == .alertFirstButtonReturn {
+        let viewRelease = AlertPresenter.present(.init(
+            title: String(localized: "MacMuster \(release.version) is available"),
+            message: String(localized: "You're running \(currentVersion ?? ""). Open the release page to download the update."),
+            style: .informational,
+            buttons: [String(localized: "View Release"), String(localized: "Later")])) == 0
+        if viewRelease {
             NSWorkspace.shared.open(release.pageURL)
             // Acted on; the banner would only repeat it. "Later" keeps the banner as a reminder.
             dismissBanner()

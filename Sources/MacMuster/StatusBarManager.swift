@@ -128,7 +128,8 @@ class StatusBarManager: NSObject {
         openPanel.prompt = String(localized: "Open")
         openPanel.title = String(localized: "Restore MacMuster Backup")
 
-        guard openPanel.runModal() == .OK, let url = openPanel.url else { return }
+        guard SystemUIGuard.allows("restore open panel"),
+              openPanel.runModal() == .OK, let url = openPanel.url else { return }
 
         Task { @MainActor in await self.restoreBackup(from: url) }
     }
