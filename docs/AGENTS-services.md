@@ -13,11 +13,11 @@ Sources/MacMuster/Services/
 ├── FolderStore.swift            # Folder CRUD
 ├── IconService.swift            # Rasterizing, folder composites, bounded decode task groups
 ├── IconCacheManager.swift       # Memory + disk icon cache (~/Library/Caches/MacMuster/icons-v4)
-├── PreferencesStore.swift       # ONLY UserDefaults accessor; private Keys enum; schema migrations
+├── PreferencesStore.swift       # UserDefaults accessor (exception: RecentAppsTracker); private Keys enum; schema migrations
 ├── ActivationManager.swift      # Global hotkey + hot corner; `HotCorner`, `HotkeyFormatter`
 ├── RecentAppsTracker.swift / RecentlyUpdatedTracker.swift / RunningAppTracker.swift
 ├── UpdateChecker.swift          # Opt-in release check (the only network code) — see Security & privacy contract
-├── DirectoryWatcher.swift       # FSEvents install/remove detection + per-bundle rewrite signals (see platform-hacks item 10)
+├── DirectoryWatcher.swift       # FSEvents install/remove detection; ignores changes inside .app bundles and dotfile churn
 ├── SmartFolderCatalog.swift     # 9 predefined categories (displayName + rawValue) + `sanitizedFolders` untrusted-input guard
 ├── SmartFolderAssigner.swift    # pure 3-tier classifier → `SmartFolderPlan` (bundle ID → vendor → name)
 ├── BundleInfoReader.swift       # off-main `Info.plist` → `BundleInfo` (size-capped, fails soft)

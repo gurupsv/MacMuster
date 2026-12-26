@@ -28,7 +28,7 @@ No dependencies (ask first). GitHub Actions are **pinned to full commit SHAs** w
 
 **Jobs.**
 - `announce` (ubuntu) validates the configuration, comments on the issue and sets `agent:working`.
-- `run-agent` (`AGENT_RUNNER`, default `macos-latest`, 75 minute limit) has read-only permissions and no persisted git credentials. It fetches the issue, pre-builds with `swift build --build-tests`, runs the agent, and uploads the patch and report as the `agent-out` artifact (7 days). The agent code comes from the private repository named by the `AGENT_REPO` variable, checked out at its default branch.
+- `run-agent` (`AGENT_RUNNER`, default `macos-latest`, 150 minute limit) has read-only permissions and no persisted git credentials. It fetches the issue, pre-builds with `swift build --build-tests`, runs the agent, and uploads the patch and report as the `agent-out` artifact (7 days). The agent code comes from the private repository named by the `AGENT_REPO` variable, checked out at its default branch.
 - `publish` (ubuntu) never runs anything the agent produced. A guard step checks the patch first. If it passes, publish applies it on a fresh `fix/…` branch, opens the PR and updates the issue comment. It never pushes to the default branch.
 
 **The guard** is bash in the workflow, tested by `tests/test_workflow_guard.py` in the agent repo. Its list is hard-coded; do not move it into a repository variable. It refuses the whole patch (no push, no PR, label `agent:needs-attention`) if the patch touches:
@@ -43,9 +43,11 @@ It does not detect deleted or skipped tests, so a maintainer must still read the
 | Kind | Name | Notes |
 |------|------|-------|
 | Variables (required) | `AGENT_REPO`, `AGENT_MODEL` | Agent repository (`owner/name`) and model (for example `openai:gpt-4.1`) |
-| Variables (optional) | `AGENT_RUNNER`, `AGENT_MAX_TOKENS`, `AGENT_MAX_MINUTES`, `AGENT_MAX_TOOL_CALLS`, `AGENT_LLM_RETRIES`, `AGENT_DIR`, `OPENAI_BASE_URL`, `LANGFUSE_BASE_URL` | Defaults are in the workflow. `AGENT_DIR` is the folder inside `AGENT_REPO` that holds `main.py` and `framework/` (empty = repo root) |
-| Secrets (required) | `AGENT_REPO_TOKEN`, `OPENAI_API_KEY` and/or `ANTHROPIC_API_KEY`, `TS_OAUTH_CLIENT_ID`, `TS_OAUTH_SECRET` | `AGENT_REPO_TOKEN` is a fine-grained, read-only "Contents" token on `AGENT_REPO`. The `TS_OAUTH_*` pair is a Tailscale OAuth client (`auth_keys` scope, owns `tag:ci`) used by the `run-agent` job to join the tailnet as an ephemeral node (`tailscale/github-action`, SHA-pinned); the step fails if they are missing |
+| Variables (optional) | `AGENT_RUNNER`, `AGENT_MAX_TOKENS`, `AGENT_MAX_MINUTES`, `AGENT_MAX_TOOL_CALLS`, `AGENT_SCOPE_GATE`, `AGENT_LLM_RETRIES`, `AGENT_LLM_TIMEOUT`, `AGENT_DIR`, `OPENAI_BASE_URL`, `LANGFUSE_BASE_URL` | Defaults are in the workflow. `AGENT_DIR` is the folder inside `AGENT_REPO` that holds `main.py` and `framework/` (empty = repo root) |
+| Secrets (required) | `AGENT_REPO_TOKEN`, `OPENAI_API_KEY` and/or `ANTHROPIC_API_KEY` | `AGENT_REPO_TOKEN` is a fine-grained, read-only "Contents" token on `AGENT_REPO`. |
 | Secrets (optional) | `AGENT_PR_TOKEN`, `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY` | PRs opened with `AGENT_PR_TOKEN` trigger the normal CI; PRs opened with the default `GITHUB_TOKEN` do not |
+
+**Tailscale is off.** The `run-agent` step that joins the tailnet (to reach a private `OPENAI_BASE_URL`) is commented out in the workflow. Turning it on needs the secrets `TS_OAUTH_CLIENT_ID` and `TS_OAUTH_SECRET` (an OAuth client with the `auth_keys` scope that owns `tag:ci`).
 
 **Keys and the agent's shell.** The LLM and Langfuse keys are in the environment of the Python process that runs the agent. The agent's shell commands and its git calls run with an allowlisted environment (toolchain variables only; `AGENT_KEEP_ENV=NAME1,NAME2` adds names). That is a leak barrier, not a sandbox. Use dedicated keys with a spend cap, and never print or log them. The allowlist lives in the agent repository, not here, and only takes effect once it is on `AGENT_REPO`'s default branch.
 
