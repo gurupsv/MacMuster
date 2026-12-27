@@ -10,6 +10,24 @@ class ApplicationService {
 
     private init() {}
 
+    /// Hands a bundle URL to LaunchServices and reports the result.
+    typealias Opener = @MainActor (URL, @escaping @Sendable (NSRunningApplication?, Error?) -> Void) -> Void
+
+    /// Production behaviour: `NSWorkspace.openApplication`, which really launches the app.
+    static let defaultOpener: Opener = { url, completion in
+        guard SystemUIGuard.allows("launch of \(url.path)") else {
+            completion(nil, CocoaError(.userCancelled))
+            return
+        }
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = true
+        NSWorkspace.shared.openApplication(at: url, configuration: configuration, completionHandler: completion)
+    }
+
+    /// Replaceable by tests only: a real launch from a test steals focus (activating Finder opens
+    /// a window) and an unlaunchable bundle raises an alert a human must dismiss.
+    var opener: Opener = ApplicationService.defaultOpener
+
     /// Launches an application asynchronously via NSWorkspace.openApplication.
     /// This is the non-blocking variant: the synchronous `NSWorkspace.open(_:)` blocked the
     /// main thread for 283–963 ms depending on app weight. `openApplication` returns in <1 ms

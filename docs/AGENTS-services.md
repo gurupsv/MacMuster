@@ -13,7 +13,7 @@ Sources/MacMuster/Services/
 ├── FolderStore.swift            # Folder CRUD
 ├── IconService.swift            # Rasterizing, folder composites, bounded decode task groups
 ├── IconCacheManager.swift       # Memory + disk icon cache (~/Library/Caches/MacMuster/icons-v4)
-├── PreferencesStore.swift       # ONLY UserDefaults accessor; private Keys enum; schema migrations
+├── PreferencesStore.swift       # UserDefaults accessor (exception: RecentAppsTracker); private Keys enum; schema migrations
 ├── ActivationManager.swift      # Global hotkey + hot corner; `HotCorner`, `HotkeyFormatter`
 ├── RecentAppsTracker.swift / RecentlyUpdatedTracker.swift / RunningAppTracker.swift
 ├── UpdateChecker.swift          # Opt-in release check (the only network code) — see Security & privacy contract
@@ -26,6 +26,7 @@ Sources/MacMuster/Services/
 ├── DragAutoScroll.swift         # pure velocity/clamp curve for scrolling the grid while dragging near its top/bottom
 ├── ScrollEdgeEffect.swift       # row fade/shrink/blur near scroll edges (pure curve + modifier)
 ├── SmartFoldersAnimation.swift  # pure "apps grouping" motion math + CPU/thermal/reduce-motion gate
+├── SystemUIGuard.swift          # Traps a debug test run before it can raise system UI (modals, panels, real launches)
 └── AlertHelper.swift            # NSAlert.showError/showInfo via injectable AlertPresenter.handler (tests record, never show)
 ```
 
