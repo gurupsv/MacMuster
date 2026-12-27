@@ -15,15 +15,12 @@ final class IconRefreshSchedulingTests: XCTestCase {
     private var library: LibraryScanState!
     private var root: URL!
     private var openedURLs: [URL] = []
-    private var originalOpener: ((URL, NSWorkspace.OpenConfiguration,
-                                  @escaping @Sendable (NSRunningApplication?, Error?) -> Void) -> Void)?
 
     override func setUp() async throws {
         // Every launch in this suite goes through a stub. A fixture bundle exists on disk, so a real
         // launch would reach LaunchServices and raise a "File Not Found" alert that needs a click.
         openedURLs = []
-        originalOpener = ApplicationService.shared.opener
-        ApplicationService.shared.opener = { [weak self] url, _, completion in
+        ApplicationService.shared.opener = { [weak self] url, completion in
             self?.openedURLs.append(url)
             completion(nil, nil)
         }
@@ -36,7 +33,7 @@ final class IconRefreshSchedulingTests: XCTestCase {
     }
 
     override func tearDown() async throws {
-        if let originalOpener { ApplicationService.shared.opener = originalOpener }
+        ApplicationService.shared.opener = ApplicationService.defaultOpener
         library.cleanupTimerAndObservers()
         library = nil
         try? FileManager.default.removeItem(at: root)

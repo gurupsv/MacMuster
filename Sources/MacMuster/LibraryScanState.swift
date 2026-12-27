@@ -458,13 +458,23 @@ class LibraryScanState {
             guard let scheduler = self?.iconRefreshScheduler else { return }
             await scheduler(ScanMetrics.installSettleNanoseconds)
             guard !Task.isCancelled, let self else { return }
-            await self.refreshIconTask(for: path).value
+            // Staleness-gated: an app writing something else into its `Resources` costs no decode.
+            await self.refreshIconTask(for: path, onlyIfStale: true).value
+            // FSEvents can collapse a large update into one event for the outer bundle, so the apps
+            // nested inside it (Simulator in Xcode) are cells that have to be checked too.
+            for nested in self.catalogPaths(nestedIn: path) where !Task.isCancelled {
+                await self.refreshIconIfStaleTask(for: nested).value
+            }
             if self.pendingIconRefreshScheduleTasks[observedBundlePath]?.id == id {
                 self.pendingIconRefreshScheduleTasks[observedBundlePath] = nil
             }
         }
         pendingIconRefreshScheduleTasks[observedBundlePath] = (id, task)
         return task
+    }
+
+    private func catalogPaths(nestedIn bundlePath: String) -> [String] {
+        appPathIndex.filter { !$0.value.isFolder && $0.key.hasPrefix(bundlePath + "/") }.map(\.key)
     }
 
     private func catalogPath(forObservedBundle observedPath: String) -> String? {
@@ -474,11 +484,9 @@ class LibraryScanState {
         }?.key
     }
 
-    /// Launch-time refresh. Every launch calls this, so an unchanged bundle must cost one `stat` and
-    /// a cache hit, not a decode: an unconditional forced decode here defeated the icon cache on
-    /// every click. A refresh already pending for this app is joined, not replaced. A bundle-change
-    /// refresh is forced for a reason the cache cannot see (a nested `.icns` rewrite leaves the root
-    /// mtime alone), so a fresh-looking cache must not turn that pending refresh into a no-op.
+    /// Launch-time refresh. Every launch calls this, so an unchanged bundle must cost a fingerprint
+    /// and a cache hit, not a decode: an unconditional forced decode here defeated the icon cache on
+    /// every click. A refresh already pending for this app is joined, not replaced.
     @discardableResult
     func refreshIconIfStaleTask(for path: String) -> Task<Void, Never> {
         if let pending = pendingIconRefreshTasks[path]?.task { return pending }
@@ -489,6 +497,9 @@ class LibraryScanState {
     func refreshIconTask(for path: String, onlyIfStale: Bool = false) -> Task<Void, Never> {
         let previous = pendingIconRefreshTasks[path]?.task
         previous?.cancel()
+        // A cancelled load can have written its cache files without publishing its icon, so after
+        // interrupting one a fresh-looking cache says nothing about what the cell shows.
+        let onlyIfStale = onlyIfStale && previous == nil
         let id = UUID()
         let task = Task { @MainActor [weak self] in
             await previous?.value
@@ -717,36 +728,22 @@ class LibraryScanState {
         // Resolved here, on the main actor — the detached task below must not read `NSApp`.
         let appearance = IconAppearance.current
 
-        // Pruning and the stale check share one cache enumeration, both off the main actor
-        // (measured at 32 ms warm / 194 ms cold; pruning used to run here first and then
-        // enumerate a second time inside the task).
+        // Off the main actor: pruning enumerates the whole cache (measured at 32 ms warm / 194 ms
+        // cold), and the check reads each app's fingerprint from disk. It is the same check a launch
+        // and a bundle event use, so all three agree on what "changed" means.
+        // An app with no entry is skipped, since a forced load would also purge its valid variant for
+        // the other appearance. The exception is an icon left uncached because it could not be
+        // verified: this is where that one is retried.
         let staleApps: [Application] = await Task.detached(priority: .utility) {
-            let cachedApps = IconCacheManager.shared.pruneDeletedApps(
-                currentAppPaths: currentPaths, keepingEntriesFor: appearance)
-            // `uniquingKeysWith` rather than `uniqueKeysWithValues`: this list is built from
-            // whatever .meta files are on disk, and a duplicate path there must degrade to
-            // "refresh it once", never trap the process. Keeping the newer mtime makes a
-            // duplicate look as fresh as its freshest entry, so it isn't refreshed forever.
-            let cachedByPath: [String: Date] = Dictionary(
-                cachedApps.map { ($0.appPath, $0.cachedMtime) },
-                uniquingKeysWith: { max($0, $1) }
-            )
-            var stale: [Application] = []
-            for (appPath, cachedMtime) in cachedByPath {
-                guard currentPaths.contains(appPath), let app = appPathIndex[appPath] else { continue }
-                // Read the bundle's mtime from disk rather than from the in-memory record. The
-                // record is written *when an icon is cached*, so comparing it against the .meta
-                // file — which stores that same value — compared a number with itself and found
-                // nothing stale, ever. This is the comparison the job exists to make, and it is
-                // on a background thread precisely so the syscalls are affordable.
-                guard let currentMtime = IconCacheManager.shared.currentBundleModificationTime(for: appPath) else {
-                    continue // Bundle vanished between the scan and now; pruning will collect it.
+            IconCacheManager.shared.pruneDeletedApps(currentAppPaths: currentPaths)
+            return appPathIndex.values.filter { app in
+                guard !app.isFolder else { return false }
+                switch IconCacheManager.shared.cachedIconStatus(for: app.path, appearance: appearance) {
+                case .stale: return true
+                case .uncached: return IconCacheManager.shared.hasInPlaceEdit(for: app.path)
+                case .current, .bundleMissing: return false
                 }
-                let cachedSec = Int(cachedMtime.timeIntervalSince1970)
-                let currentSec = Int(currentMtime.timeIntervalSince1970)
-                if cachedSec != currentSec { stale.append(app) }
             }
-            return stale
         }.value
 
         guard !staleApps.isEmpty else { return }

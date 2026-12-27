@@ -34,19 +34,22 @@ final class IconService {
     /// system theme *at draw time* — so a theme toggle mid-batch would bake the new variant
     /// into a bitmap the caller then files under the old one.
     nonisolated static func rasterize(_ path: String, pixelSize: Int, appearance: IconAppearance) -> NSImage {
+        rasterize(pixelSize: pixelSize, appearance: appearance) { NSWorkspace.shared.icon(forFile: path) }
+    }
+
+    /// `source` runs inside the appearance, since resolving the icon can depend on it too.
+    nonisolated private static func rasterize(pixelSize: Int, appearance: IconAppearance, source: () -> NSImage) -> NSImage {
         guard let nsAppearance = appearance.nsAppearance else {
-            return rasterizeInCurrentAppearance(path, pixelSize: pixelSize)
+            return rasterizeInCurrentAppearance(source(), pixelSize: pixelSize)
         }
         var result: NSImage!
         nsAppearance.performAsCurrentDrawingAppearance {
-            result = rasterizeInCurrentAppearance(path, pixelSize: pixelSize)
+            result = rasterizeInCurrentAppearance(source(), pixelSize: pixelSize)
         }
         return result
     }
 
-    nonisolated private static func rasterizeInCurrentAppearance(_ path: String, pixelSize: Int) -> NSImage {
-        let icon = NSWorkspace.shared.icon(forFile: path)
-
+    nonisolated private static func rasterizeInCurrentAppearance(_ icon: NSImage, pixelSize: Int) -> NSImage {
         // Fallback 1: Try to draw into a CGContext (works for most icons)
         var proposed = NSRect(x: 0, y: 0, width: pixelSize, height: pixelSize)
         if let cg = icon.cgImage(forProposedRect: &proposed, context: nil, hints: nil),
@@ -223,11 +226,27 @@ final class IconService {
 
         // Read before rasterizing so the cache entry is stamped with the version actually drawn.
         let mtimeBeforeRaster = cache.currentBundleModificationTime(for: path)
-        let icon = decodeIcon(path, IconMetrics.iconRasterPixelSizePx, appearance)
+        let fingerprint = cache.currentIconFingerprint(for: path)
+        let pixelSize = IconMetrics.iconRasterPixelSizePx
+        let source = cache.artworkSource(for: path, fingerprint: fingerprint)
+        var isVerified = source != .unverifiedWorkspace
+        let icon: NSImage
+        if case .iconFile(let url) = source {
+            if let declared = NSImage(contentsOfFile: url.path) {
+                icon = rasterize(pixelSize: pixelSize, appearance: appearance) { declared }
+            } else {
+                // Unreadable (half-written, say): show what the system has, but do not record it.
+                icon = decodeIcon(path, pixelSize, appearance)
+                isVerified = false
+            }
+        } else {
+            icon = decodeIcon(path, pixelSize, appearance)
+        }
         // Publication re-checks currency and cancellation under the cache's lock, so a load
         // cancelled or superseded after this point publishes nothing.
         // Keep what the cache hands back (PNG-backed, decoded lazily), not the rasterized bitmap.
-        return cache.cacheIcon(icon, for: path, appearance: appearance, bundleMtime: mtimeBeforeRaster, loadID: loadID)
+        return cache.cacheIcon(icon, for: path, appearance: appearance, bundleMtime: mtimeBeforeRaster,
+                               iconFingerprint: fingerprint, isVerified: isVerified, loadID: loadID)
     }
     
     func updateIconsInPlace(for displayOrder: [Application], with loadedIcons: [(String, NSImage)]) -> [Application] {

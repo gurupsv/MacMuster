@@ -777,10 +777,9 @@ final class AppModelTests: XCTestCase {
         appModel.setApplications([app])
 
         let service = ApplicationService.shared
-        let originalOpener = service.opener
-        defer { service.opener = originalOpener }
+        defer { service.opener = ApplicationService.defaultOpener }
         var openedURLs: [URL] = []
-        service.opener = { url, _, _ in openedURLs.append(url) }
+        service.opener = { url, _ in openedURLs.append(url) }
 
         let iconRefreshRequested = expectation(description: "targeted icon refresh requested")
         var requestedPaths: [String] = []

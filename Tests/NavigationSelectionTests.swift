@@ -388,10 +388,9 @@ final class NavigationSelectionTests: XCTestCase {
         library.setApplications([app])
         navigation.selectedAppIndex = 0
 
-        let originalOpener = ApplicationService.shared.opener
-        defer { ApplicationService.shared.opener = originalOpener }
+        defer { ApplicationService.shared.opener = ApplicationService.defaultOpener }
         var openedURLs: [URL] = []
-        ApplicationService.shared.opener = { url, _, _ in openedURLs.append(url) }
+        ApplicationService.shared.opener = { url, _ in openedURLs.append(url) }
 
         let refreshCompleted = expectation(description: "targeted icon refresh completed")
         var loadedPaths: [String] = []

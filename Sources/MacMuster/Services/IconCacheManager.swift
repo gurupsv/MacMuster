@@ -63,12 +63,21 @@ nonisolated final class IconCacheManager: @unchecked Sendable {
     /// Paths whose forced refresh has purged the cache but not yet published a replacement. Reads
     /// are refused while a path is in this set, so a purged variant cannot be served back.
     private var forcedRefreshPending = Set<String>()
+    /// Apps whose artwork was rewritten in place, with the bundle mtime at which that was seen. The
+    /// system's icon cache is keyed on that mtime, so `NSWorkspace` keeps answering with the old
+    /// artwork until it moves. Kept outside the icon cache on purpose: "Refresh Now" wipes the cache
+    /// and re-decodes, and would otherwise draw the old artwork and file it as current.
+    private var inPlaceEdits: [String: Int] = [:]
 
     /// Starts a load for `appPath` and returns its identity. A forced load purges every appearance
     /// variant *before* it becomes current. Nothing else can then publish or read a stale variant
     /// in between, and a later ordinary load that supersedes this one cannot skip the purge.
     func beginIconLoad(for appPath: String, force: Bool) -> UUID {
-        if force { deleteCacheAllAppearances(for: appPath) }
+        if force {
+            // Before the purge: the recorded fingerprint is the only evidence of an in-place edit.
+            noteInPlaceEdit(for: appPath)
+            deleteCacheAllAppearances(for: appPath)
+        }
         iconLoadLock.lock()
         defer { iconLoadLock.unlock() }
         let id = UUID()
@@ -93,6 +102,52 @@ nonisolated final class IconCacheManager: @unchecked Sendable {
         }
     }
 
+    /// Where a decode has to read an app's artwork from.
+    enum ArtworkSource: Equatable {
+        /// `NSWorkspace`, which renders the icon exactly as Finder and the Dock do.
+        case workspace
+        /// The bundle's own `.icns`, rewritten in place, so `NSWorkspace` still has the old one.
+        case iconFile(URL)
+        /// `NSWorkspace`, but the asset catalog was rewritten in place and nothing public can render
+        /// it afresh. The result may be the old artwork, so it must not be recorded as current.
+        case unverifiedWorkspace
+    }
+
+    /// The source for a decode of the bundle described by `fingerprint`. An app with an asset-catalog
+    /// icon never falls back to its `.icns`: the two differ visibly in most apps that ship both, and
+    /// Finder shows the catalog one.
+    func artworkSource(for appPath: String, fingerprint: IconFingerprint?) -> ArtworkSource {
+        guard let fingerprint else { return .workspace }
+        iconLoadLock.lock()
+        defer { iconLoadLock.unlock() }
+        guard let editedAt = inPlaceEdits[appPath] else { return .workspace }
+        guard editedAt == fingerprint.bundle else {
+            // The bundle mtime moved since, which makes the system re-read the icon by itself.
+            inPlaceEdits[appPath] = nil
+            return .workspace
+        }
+        if fingerprint.usesAssetCatalog { return .unverifiedWorkspace }
+        return Self.iconArtwork(for: appPath).map { .iconFile($0.url) } ?? .workspace
+    }
+
+    /// True while the system's own copy of the app's icon is known to predate the artwork on disk.
+    func hasInPlaceEdit(for appPath: String) -> Bool {
+        iconLoadLock.withLock { inPlaceEdits[appPath] != nil }
+    }
+
+    /// Records an in-place edit when any cached variant was drawn from different artwork although the
+    /// bundle's own mtime has not moved.
+    private func noteInPlaceEdit(for appPath: String) {
+        guard let current = currentIconFingerprint(for: appPath) else { return }
+        let edited = IconAppearance.allCases.contains { appearance in
+            guard let recorded = cachedEntry(for: appPath, appearance: appearance)?.iconFingerprint else { return false }
+            return recorded.bundle == current.bundle && recorded.artwork != current.artwork
+        }
+        guard edited else { return }
+        iconLoadLock.lock()
+        inPlaceEdits[appPath] = current.bundle
+        iconLoadLock.unlock()
+    }
 
     /// In-memory layer in front of the disk cache. A cache hit here skips the SHA256 key
     /// derivation, 5 file-existence/stat syscalls, two disk reads (meta + icon), the JSON decode,
@@ -189,6 +244,8 @@ nonisolated final class IconCacheManager: @unchecked Sendable {
         /// Appearance this icon was rasterized under. Without it, the two per-appearance
         /// variants of one app are indistinguishable when enumerated off disk.
         let appearance: IconAppearance
+        /// What the icon was drawn from. Optional so entries written before it existed still decode.
+        let iconFingerprint: IconFingerprint?
     }
 
     /// Tries to load a cached icon for the given app path. Returns nil if cache miss or stale.
@@ -283,11 +340,110 @@ nonisolated final class IconCacheManager: @unchecked Sendable {
         return nil
     }
 
-    /// True when a cached icon for this appearance still matches the bundle's current mtime.
-    /// Reuses `cachedIcon`'s validation, so a stale entry is dropped as a side effect. The launch
-    /// path calls this on every launch: a memory hit costs one `stat`, which keeps it near free.
+    /// True when a cached icon for this appearance was drawn from the artwork now in the bundle.
+    /// Costs one small `.meta` read, one `Info.plist` read and two `stat`s, against a decode of
+    /// several ms, so launches and bundle events can both afford it. Call off the main actor.
     func isCachedIconFresh(for appPath: String, appearance: IconAppearance) -> Bool {
-        cachedIcon(for: appPath, appearance: appearance) != nil
+        cachedIconStatus(for: appPath, appearance: appearance) == .current
+            && cachedIcon(for: appPath, appearance: appearance) != nil
+    }
+
+    enum CachedIconStatus: Equatable {
+        case current
+        /// The bundle or its icon artwork changed since the icon was drawn.
+        case stale
+        case uncached
+        /// The bundle cannot be read, so there is nothing to draw a replacement from.
+        case bundleMissing
+    }
+
+    /// Compares what the cached icon was drawn from with what is on disk now. Never drops the entry:
+    /// `beginIconLoad` still needs it to tell an in-place edit from a replaced bundle.
+    func cachedIconStatus(for appPath: String, appearance: IconAppearance) -> CachedIconStatus {
+        guard let current = currentIconFingerprint(for: appPath) else { return .bundleMissing }
+        guard let entry = cachedEntry(for: appPath, appearance: appearance) else { return .uncached }
+        guard Int(entry.bundleMtime.timeIntervalSince1970) == current.bundle else { return .stale }
+        guard let recorded = entry.iconFingerprint else {
+            // Written before fingerprints existed. Adopt the artwork on disk as its baseline, or an
+            // upgraded library would stay blind to in-place edits until each bundle is replaced.
+            writeMeta(CacheEntry(appPath: appPath, bundleMtime: entry.bundleMtime,
+                                 appearance: appearance, iconFingerprint: current))
+            return .current
+        }
+        return recorded == current ? .current : .stale
+    }
+
+    private func cachedEntry(for appPath: String, appearance: IconAppearance) -> CacheEntry? {
+        guard let data = try? Data(contentsOf: metaURL(for: appPath, appearance: appearance)) else { return nil }
+        return try? JSONDecoder().decode(CacheEntry.self, from: data)
+    }
+
+    private func metaURL(for appPath: String, appearance: IconAppearance) -> URL {
+        cacheDir.appendingPathComponent(cacheKey(for: appPath, appearance: appearance) + ".meta", isDirectory: false)
+    }
+
+    private func writeMeta(_ entry: CacheEntry) {
+        guard let data = try? JSONEncoder().encode(entry) else { return }
+        try? data.write(to: metaURL(for: entry.appPath, appearance: entry.appearance), options: .atomic)
+    }
+
+    // MARK: - Icon Fingerprint
+
+    /// What decides the bitmap an app renders. The `.app` folder's mtime alone is not enough: a
+    /// directory's mtime moves only when its own entries change, so an icon rewritten *inside* the
+    /// bundle left the old one looking current.
+    struct IconFingerprint: Codable, Equatable, Sendable {
+        /// The bundle folder's mtime, in whole seconds.
+        let bundle: Int
+        /// Name, mtime and size of the one file the icon comes from. Not the whole `Info.plist`: an
+        /// app rewriting its plist without changing the icon must not cost a decode.
+        let artwork: String
+        let usesAssetCatalog: Bool
+    }
+
+    /// Reads the disk, so call it off the main actor. Nil when the bundle cannot be read.
+    func currentIconFingerprint(for appPath: String) -> IconFingerprint? {
+        guard let mtime = currentBundleModificationTime(for: appPath) else { return nil }
+        let artwork = Self.iconArtwork(for: appPath)
+        return IconFingerprint(bundle: Int(mtime.timeIntervalSince1970),
+                               artwork: artwork?.stamp ?? "",
+                               usesAssetCatalog: artwork?.isCatalog ?? false)
+    }
+
+    /// The file an app's icon comes from: `Assets.car` when the plist names a catalog icon, else the
+    /// `.icns` it names. Reads the plist directly because `Bundle` caches it for the life of the
+    /// process. The names come from an app bundle, so one that could point outside
+    /// `Contents/Resources` is refused.
+    private static func iconArtwork(for appPath: String) -> (url: URL, stamp: String, isCatalog: Bool)? {
+        let contents = URL(fileURLWithPath: appPath, isDirectory: true)
+            .appendingPathComponent("Contents", isDirectory: true)
+        let resources = contents.appendingPathComponent("Resources", isDirectory: true)
+        let plistData = try? Data(contentsOf: contents.appendingPathComponent("Info.plist", isDirectory: false))
+        let plist = plistData.flatMap {
+            try? PropertyListSerialization.propertyList(from: $0, format: nil) as? [String: Any]
+        } ?? [:]
+        func name(_ key: String) -> String? {
+            guard let value = plist[key] as? String, !value.isEmpty, value.utf8.count <= 255,
+                  !value.contains("/"), value != "..", value != "." else { return nil }
+            return value
+        }
+
+        if let iconName = name("CFBundleIconName") {
+            let catalog = resources.appendingPathComponent("Assets.car", isDirectory: false)
+            if let stamp = fileStamp(catalog) { return (catalog, "\(iconName)@\(stamp)", true) }
+        }
+        var fileName = name("CFBundleIconFile") ?? "AppIcon"
+        if !fileName.lowercased().hasSuffix(".icns") { fileName += ".icns" }
+        let iconFile = resources.appendingPathComponent(fileName, isDirectory: false)
+        return fileStamp(iconFile).map { (iconFile, $0, false) }
+    }
+
+    /// `name:mtime:size`, or nil when the file is not there.
+    private static func fileStamp(_ url: URL) -> String? {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let mtime = attributes[.modificationDate] as? Date else { return nil }
+        let size = (attributes[.size] as? NSNumber)?.int64Value ?? 0
+        return "\(url.lastPathComponent):\(mtime.timeIntervalSince1970):\(size)"
     }
 
     /// Saves an icon to cache along with bundle modification time, and returns the image the caller
@@ -315,10 +471,11 @@ nonisolated final class IconCacheManager: @unchecked Sendable {
         guard let bundleMtime = preRasterMtime ?? currentBundleModificationTime(for: appPath) else {
             return icon
         }
+        let fingerprint = currentIconFingerprint(for: appPath)
         let encoded = Self.encodeForCache(icon)
         storeInMemory(encoded.resident, key: memoryCacheKey(appPath, appearance: appearance), renderedFor: bundleMtime)
         if let png = encoded.png {
-            writeCacheFiles(png, for: appPath, appearance: appearance, bundleMtime: bundleMtime)
+            writeCacheFiles(png, for: appPath, appearance: appearance, bundleMtime: bundleMtime, iconFingerprint: fingerprint)
         }
         return encoded.resident
     }
@@ -330,13 +487,18 @@ nonisolated final class IconCacheManager: @unchecked Sendable {
     /// marker are updated in one locked step, after a final check that the load is still current
     /// and not cancelled. A file written by a load that is superseded during the write stays valid:
     /// it carries the mtime read before rasterizing, so a changed bundle invalidates it on read.
+    ///
+    /// `iconFingerprint` is likewise the one read *before* rasterizing. `isVerified: false` hands the
+    /// icon back without recording it anywhere, for artwork that may be out of date: the app then
+    /// counts as uncached, so the next launch or sweep tries again instead of trusting it.
     @discardableResult
-    func cacheIcon(_ icon: NSImage, for appPath: String, appearance: IconAppearance, bundleMtime: Date?, loadID: UUID) -> NSImage? {
+    func cacheIcon(_ icon: NSImage, for appPath: String, appearance: IconAppearance, bundleMtime: Date?,
+                   iconFingerprint: IconFingerprint? = nil, isVerified: Bool = true, loadID: UUID) -> NSImage? {
         guard isCurrentIconLoad(loadID, for: appPath) else { return nil }
-        let stamp = bundleMtime ?? currentBundleModificationTime(for: appPath)
+        let stamp = isVerified ? bundleMtime ?? currentBundleModificationTime(for: appPath) : nil
         let encoded = Self.encodeForCache(icon)
         if let stamp, let png = encoded.png {
-            writeCacheFiles(png, for: appPath, appearance: appearance, bundleMtime: stamp)
+            writeCacheFiles(png, for: appPath, appearance: appearance, bundleMtime: stamp, iconFingerprint: iconFingerprint)
         }
 
         iconLoadLock.lock()
@@ -366,7 +528,8 @@ nonisolated final class IconCacheManager: @unchecked Sendable {
     }
 
     /// Writes the icon file and its metadata sidecar. Failure is silent: the cache is not critical.
-    private func writeCacheFiles(_ png: Data, for appPath: String, appearance: IconAppearance, bundleMtime: Date) {
+    private func writeCacheFiles(_ png: Data, for appPath: String, appearance: IconAppearance, bundleMtime: Date,
+                                 iconFingerprint: IconFingerprint?) {
         do {
             try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
             let cacheKey = cacheKey(for: appPath, appearance: appearance)
@@ -374,7 +537,8 @@ nonisolated final class IconCacheManager: @unchecked Sendable {
             let metaURL = cacheDir.appendingPathComponent(cacheKey + ".meta", isDirectory: false)
             try png.write(to: iconURL)
 
-            let entry = CacheEntry(appPath: appPath, bundleMtime: bundleMtime, appearance: appearance)
+            let entry = CacheEntry(appPath: appPath, bundleMtime: bundleMtime, appearance: appearance,
+                                   iconFingerprint: iconFingerprint)
             let metaData = try JSONEncoder().encode(entry)
             try metaData.write(to: metaURL)
         } catch {

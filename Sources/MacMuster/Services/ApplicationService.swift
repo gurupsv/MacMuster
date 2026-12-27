@@ -4,10 +4,6 @@ import AppKit
 class ApplicationService {
     static let shared = ApplicationService()
 
-    var opener: (URL, NSWorkspace.OpenConfiguration, @escaping @Sendable (NSRunningApplication?, Error?) -> Void) -> Void = { url, configuration, completion in
-        NSWorkspace.shared.openApplication(at: url, configuration: configuration, completionHandler: completion)
-    }
-
     private init() {}
 
     /// Hands a bundle URL to LaunchServices and reports the result.
@@ -29,6 +25,7 @@ class ApplicationService {
     var opener: Opener = ApplicationService.defaultOpener
 
     /// Launches an application asynchronously via NSWorkspace.openApplication.
+    ///
     /// This is the non-blocking variant: the synchronous `NSWorkspace.open(_:)` blocked the
     /// main thread for 283–963 ms depending on app weight. `openApplication` returns in <1 ms
     /// and reports the result on a completion handler, keeping the UI responsive.
@@ -50,10 +47,7 @@ class ApplicationService {
             return
         }
 
-        let configuration = NSWorkspace.OpenConfiguration()
-        configuration.activates = true
-
-        opener(URL(fileURLWithPath: path), configuration) { runningApp, error in
+        opener(URL(fileURLWithPath: path)) { runningApp, error in
             Task { @MainActor in
                 // Un-minimize if the app was running but hidden (see F-11)
                 if let runningApp, runningApp.isHidden {
