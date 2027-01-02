@@ -330,7 +330,9 @@ final class BackupManagerTests: XCTestCase {
         // Keys must look like real cache filenames (64-char lowercase hex) — `restoreIconPack`
         // rejects anything else, since the key becomes a write path. See BackupIntegrityTests.
         let restoreTestKey = String(repeating: "a1b2c3d4", count: 8)
-        let iconPack = BackupManager.IconPack(entries: [restoreTestKey: Data([0x11, 0x22])])
+        // A real PNG: restore refuses bitmaps that are not plausible PNGs (M1).
+        let restoreTestPNG = makeTestPNG()
+        let iconPack = BackupManager.IconPack(entries: [restoreTestKey: restoreTestPNG])
         let archive = BackupManager.BackupArchive(
             appFolders: [],
             customOrder: [:],
@@ -365,7 +367,7 @@ final class BackupManagerTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: restoredFile.path),
             "Restored icon should be written to the v4 cache directory")
         let restoredData = try Data(contentsOf: restoredFile)
-        XCTAssertEqual(restoredData, Data([0x11, 0x22]),
+        XCTAssertEqual(restoredData, restoreTestPNG,
             "Restored icon data should match the original")
 
         try? FileManager.default.removeItem(at: cacheDir)

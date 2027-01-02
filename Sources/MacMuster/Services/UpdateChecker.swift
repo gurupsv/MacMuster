@@ -44,7 +44,12 @@ final class UpdateChecker {
     private(set) var lastCheckDate: Date?
 
     private var dismissedVersion: String?
-    @ObservationIgnored private var isChecking = false
+    /// The check in progress, if any. A second caller (the menu item during the launch check)
+    /// awaits this one rather than being told the check failed.
+    @ObservationIgnored private var inFlightCheck: Task<Outcome, Never>?
+    /// Fetches and parses the latest release. Replaceable so tests can drive `check` without the
+    /// network; restore `UpdateChecker.fetchLatestRelease` afterwards.
+    @ObservationIgnored var fetcher: @Sendable () async -> Release? = { await UpdateChecker.fetchLatestRelease() }
 
     /// What the launcher banner should show: the available release, unless the user is opted out
     /// or already closed the banner for this version.
@@ -80,8 +85,20 @@ final class UpdateChecker {
         return Release(version: version, pageURL: url)
     }
 
+    /// `URL.path` keeps `..` segments (and decodes `%2e` into them), while the browser resolves
+    /// them: `/gurupsv/MacMuster/releases/../../evil/x` passed a plain prefix test and opened
+    /// `github.com/gurupsv/evil/x`. So dot segments, encoded dots and slashes, credentials and
+    /// ports are refused outright, and the prefix must end at a path-segment boundary.
     nonisolated static func isReleaseURL(_ url: URL) -> Bool {
-        url.scheme == "https" && url.host == "github.com" && url.path.hasPrefix(UpdateMetrics.releasePathPrefix)
+        guard url.scheme == "https", url.host == "github.com",
+              url.user == nil, url.password == nil, url.port == nil else { return false }
+        let encoded = (url.absoluteString as NSString).lowercased
+        guard !["%2e", "%2f", "%5c", "\\"].contains(where: { encoded.contains($0) }) else { return false }
+        let path = url.path
+        guard !path.split(separator: "/", omittingEmptySubsequences: false).contains(where: { $0 == "." || $0 == ".." })
+        else { return false }
+        let prefix = UpdateMetrics.releasePathPrefix
+        return path == prefix || path.hasPrefix(prefix + "/")
     }
 
     /// `"v1.0.13"` → `"1.0.13"`; nil unless every dot-separated component is a plain integer.
@@ -142,23 +159,54 @@ final class UpdateChecker {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
     }
 
-    private func fetchLatest() async -> Release? {
+    /// The network fetch, off the main actor. The body is streamed and abandoned past
+    /// `UpdateMetrics.maxResponseBytes`: `data(for:)` buffered the whole response before the cap
+    /// in `parseLatestRelease` could look at it, so the cap bounded parsing but not memory.
+    nonisolated static func fetchLatestRelease() async -> Release? {
         var request = URLRequest(url: UpdateMetrics.latestReleaseAPI)
         request.timeoutInterval = UpdateMetrics.requestTimeout
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        // Ephemeral: no cookies, cache or credential storage.
+        // Ephemeral: no cookies, cache or credential storage. Cancelled rather than finished on
+        // the way out, so a body abandoned at the cap stops downloading.
         let session = URLSession(configuration: .ephemeral)
-        defer { session.finishTasksAndInvalidate() }
-        guard let (data, response) = try? await session.data(for: request),
-              (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
-        return await Task.detached(priority: .utility) { Self.parseLatestRelease(from: data) }.value
+        defer { session.invalidateAndCancel() }
+        guard let (bytes, response) = try? await session.bytes(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              response.expectedContentLength <= Int64(UpdateMetrics.maxResponseBytes),
+              let data = (try? await collect(bytes, upTo: UpdateMetrics.maxResponseBytes)) ?? nil
+        else { return nil }
+        return parseLatestRelease(from: data)
+    }
+
+    /// Collects `bytes` into `Data`, or returns nil as soon as more than `limit` arrive — the
+    /// rest of the sequence is never read.
+    nonisolated static func collect<S: AsyncSequence>(_ bytes: S, upTo limit: Int) async throws -> Data?
+    where S.Element == UInt8 {
+        var data = Data()
+        for try await byte in bytes {
+            data.append(byte)
+            if data.count > limit { return nil }
+        }
+        return data
     }
 
     func check() async -> Outcome {
-        guard !isChecking, let current = currentVersion else { return .failed }
-        isChecking = true
-        defer { isChecking = false }
-        return applyCheckResult(await fetchLatest(), current: current, at: Date())
+        await check(current: currentVersion)
+    }
+
+    /// Runs one check, or joins the one already running. Split from `check()` because the running
+    /// version comes from the app bundle, which unit tests do not have.
+    func check(current: String?) async -> Outcome {
+        if let inFlightCheck { return await inFlightCheck.value }
+        guard let current else { return .failed }
+        let fetch = fetcher
+        let task = Task { @MainActor in
+            self.applyCheckResult(await fetch(), current: current, at: Date())
+        }
+        inFlightCheck = task
+        let outcome = await task.value
+        inFlightCheck = nil
+        return outcome
     }
 
     /// Records a finished check. A failed fetch (`release == nil`: offline, non-200, unparsable)

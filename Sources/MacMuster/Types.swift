@@ -137,6 +137,14 @@ struct Application: Identifiable, Hashable {
     var provenanceWarning: String? {
         guard !isFromTrustedLocation else { return nil }
         let containingFolder = (resolvedPath as NSString).deletingLastPathComponent
+        // A top-level `.app` symlink is listed under the link's name (Safari in /Applications is
+        // such a link, so links cannot simply be skipped). When the link names a different bundle
+        // than it points at — `Safari.app` → `Evil.app` — the cell shows a name the app does not
+        // have, so say so explicitly rather than only where it lives.
+        let realName = (resolvedPath as NSString).lastPathComponent
+        if (path as NSString).lastPathComponent.caseInsensitiveCompare(realName) != .orderedSame {
+            return String(localized: "This is a link to \(realName) in \(containingFolder), not an app in /Applications or /System/Applications — verify this app's source.")
+        }
         let homeApplications = (NSHomeDirectory() as NSString).appendingPathComponent("Applications")
         if containingFolder == homeApplications {
             return String(localized: "Installed in your personal Applications folder (~/Applications), not the system /Applications — verify this app's source.")

@@ -325,14 +325,13 @@ class AppModel {
     func launchAndDismiss(_ app: Application) {
         launchingAppPath = app.path
 
-        let feedbackDuration: UInt64 = shouldReduceMotion ? 0 : LaunchMetrics.dismissFeedbackNanoseconds
-        let dismissTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: feedbackDuration)
-            guard !Task.isCancelled else { return }
-            launchingAppPath = nil
-            StatusBarManager.shared.hideWindow()
+        let dismissTask = LaunchDismissal.schedule(LaunchDismissal.duration(shouldReduceMotion)) {
+            self.launchingAppPath = nil
+            LaunchDismissal.dismiss()
         }
 
+        // Staleness-gated: nearly free for an unchanged bundle. Keyboard launches do the same.
+        library.refreshIconIfStaleTask(for: app.path)
         ApplicationService.shared.launchApplication(at: app.path, appModel: self) { success in
             guard !success else { return }
             // A launch that fails fast can beat the dismissal — cancel it so the launcher doesn't

@@ -21,6 +21,32 @@
                 <string>CA92.1</string>
             </array>
         </dict>
+        <dict>
+            <key>NSPrivacyAccessedAPIType</key>
+            <string>NSPrivacyAccessedAPICategoryFileTimestamp</string>
+            <key>NSPrivacyAccessedAPITypeReasons</key>
+            <array>
+                <!-- DDA9.1: app-bundle modification dates (stat / attributesOfItem /
+                     modificationDate) drive what the launcher shows: the "Newly Installed" and
+                     "recently updated" badges, sorting by install date, and whether a cached icon
+                     still matches the bundle it was drawn from. Nothing derived from them leaves
+                     the device. -->
+                <string>DDA9.1</string>
+                <!-- 3B52.1: the same reads on apps inside scan folders the user picked with the
+                     folder chooser in Settings. -->
+                <string>3B52.1</string>
+            </array>
+        </dict>
+        <dict>
+            <key>NSPrivacyAccessedAPIType</key>
+            <string>NSPrivacyAccessedAPICategorySystemBootTime</string>
+            <key>NSPrivacyAccessedAPITypeReasons</key>
+            <array>
+                <!-- 35F9.1: ProcessInfo.systemUptime only measures time between events inside the
+                     app (drag auto-scroll pacing in OverlayWindowManager). Never sent anywhere. -->
+                <string>35F9.1</string>
+            </array>
+        </dict>
     </array>
 </dict>
 </plist>

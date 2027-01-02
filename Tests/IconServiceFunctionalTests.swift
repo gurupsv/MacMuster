@@ -327,4 +327,94 @@ final class IconServiceFunctionalTests: XCTestCase {
         XCTAssertNil(result[1].icon,
             "Unrelated icons should not be assigned")
     }
+
+    // A forced refresh must replace only the target's current variant and preserve neighboring apps.
+    func testForcedRefreshReplacesCurrentVariantAndInvalidatesOnlyTargetAppAlternateVariant() async throws {
+        let temporaryRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("IconServiceFunctionalTests-\(UUID().uuidString)", isDirectory: true)
+        let targetURL = temporaryRoot.appendingPathComponent("Target.app", isDirectory: true)
+        let neighborURL = temporaryRoot.appendingPathComponent("Neighbor.app", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: temporaryRoot) }
+        createTemporaryAppDirectory(at: targetURL)
+        createTemporaryAppDirectory(at: neighborURL)
+
+        let target = makeApp("Target", path: targetURL.path)
+        let neighbor = makeApp("Neighbor", path: neighborURL.path)
+        let current = IconAppearance.current
+        let alternate = try XCTUnwrap(IconAppearance.allCases.first { $0 != current })
+        let cache = IconCacheManager.shared
+        let staleCurrent = cache.cacheIcon(makeColoredIcon(.systemRed), for: target.path, appearance: current)
+        _ = cache.cacheIcon(makeColoredIcon(.systemBlue), for: target.path, appearance: alternate)
+        let neighborCurrent = cache.cacheIcon(makeColoredIcon(.systemGreen), for: neighbor.path, appearance: current)
+        let neighborAlternate = cache.cacheIcon(makeColoredIcon(.systemOrange), for: neighbor.path, appearance: alternate)
+
+        let result = await service.loadMissingIcons(for: [target], force: true)
+
+        XCTAssertEqual(result.count, 1)
+        XCTAssertEqual(result.first?.0, target.path)
+        let refreshedIcon = try XCTUnwrap(result.first?.1)
+        XCTAssertFalse(refreshedIcon === staleCurrent, "A forced refresh must bypass the stale current-appearance cache")
+        XCTAssertTrue(cache.cachedIcon(for: target.path, appearance: current) === refreshedIcon)
+        XCTAssertNil(cache.cachedIcon(for: target.path, appearance: alternate))
+        XCTAssertTrue(cache.cachedIcon(for: neighbor.path, appearance: current) === neighborCurrent)
+        XCTAssertTrue(cache.cachedIcon(for: neighbor.path, appearance: alternate) === neighborAlternate)
+    }
+
+
+    // Cancellation while a forced decode is paused must prevent the completed image from being published.
+    func testCancelledForcedDecodeDoesNotWriteIconToCache() async {
+        let temporaryRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("IconServiceFunctionalTests-\(UUID().uuidString)", isDirectory: true)
+        let bundleURL = temporaryRoot.appendingPathComponent("Cancelled.app", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: temporaryRoot) }
+        createTemporaryAppDirectory(at: bundleURL)
+        createTemporaryAppDirectory(at: bundleURL.appendingPathComponent("Contents", isDirectory: true))
+
+        let app = makeApp("Cancelled", path: bundleURL.path)
+        let decodeEntered = DispatchSemaphore(value: 0)
+        let resumeDecode = DispatchSemaphore(value: 0)
+        let task = Task {
+            await service.loadMissingIcons(for: [app], force: true) { _, _, _ in
+                decodeEntered.signal()
+                resumeDecode.wait()
+                return NSImage(size: NSSize(width: 16, height: 16))
+            }
+        }
+        defer { resumeDecode.signal() }
+
+        // Waits off the main actor (the decoder signals from a background queue). The closure
+        // calls a file-level helper: referring to `Self` from a detached closure in this
+        // @MainActor class crashed the Swift 6.3 region-isolation checker in CI.
+        let enteredWait = Task.detached { waitForDecodeSignal(decodeEntered) }
+        let decoderStarted = await enteredWait.value
+        XCTAssertEqual(decoderStarted, .success,
+            "The injected decoder should start before cancellation")
+        task.cancel()
+        resumeDecode.signal()
+        let result = await task.value
+
+        XCTAssertTrue(result.isEmpty, "A cancelled forced decode should return no entries")
+        XCTAssertNil(IconCacheManager.shared.cachedIcon(for: app.path, appearance: IconAppearance.current),
+            "A cancelled forced decode must not publish its completed image to the cache")
+    }
+    private func createTemporaryAppDirectory(at url: URL) {
+        XCTAssertNoThrow(try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true))
+    }
+
+    private func makeColoredIcon(_ color: NSColor) -> NSImage {
+        let image = NSImage(size: NSSize(width: 16, height: 16))
+        image.lockFocus()
+        color.setFill()
+        NSRect(origin: .zero, size: image.size).fill()
+        image.unlockFocus()
+        return image
+    }
+
+}
+
+/// Blocks for up to 5 s on `semaphore`. A free function, not a static on the test class: called
+/// as `Self.…` from a detached closure it crashed Swift 6.3's region-isolation checker.
+/// Synchronous because `DispatchSemaphore.wait` is unavailable from async contexts.
+private func waitForDecodeSignal(_ semaphore: DispatchSemaphore) -> DispatchTimeoutResult {
+    semaphore.wait(timeout: .now() + 5)
 }

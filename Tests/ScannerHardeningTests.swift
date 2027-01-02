@@ -237,4 +237,43 @@ final class ScannerHardeningTests: XCTestCase {
         let b = try XCTUnwrap(second.apps.first { $0.name == "Stable" }).installationDate
         XCTAssertEqual(a, b, "Two scans of an unchanged bundle must report the same installation date")
     }
+
+    // MARK: - L5: top-level .app symlinks
+
+    func testTopLevelAppSymlinkIsListedAndJudgedByItsTarget() throws {
+        // `/Applications/Safari.app` is itself such a link on current macOS, so links are listed —
+        // but a link outside the trusted locations must still be badged.
+        let scanned = root.appendingPathComponent("scanned", isDirectory: true)
+        try FileManager.default.createDirectory(at: scanned, withIntermediateDirectories: true)
+        let target = root.appendingPathComponent("elsewhere/Tool.app", isDirectory: true)
+        try makeBundle(at: target)
+        try FileManager.default.createSymbolicLink(
+            at: scanned.appendingPathComponent("Tool.app"), withDestinationURL: target)
+
+        let apps = ApplicationScanner.shared.scanDirectories(directories: [scanned.path]).apps
+        let listed = try XCTUnwrap(apps.first { $0.name == "Tool" }, "A top-level .app link should be listed")
+        XCTAssertFalse(listed.isFromTrustedLocation)
+        XCTAssertNotNil(listed.provenanceWarning)
+    }
+
+    func testRenamedLinkWarningSaysItIsALinkToAnotherApp() throws {
+        let target = root.appendingPathComponent("Downloads/Evil.app", isDirectory: true)
+        try makeBundle(at: target)
+        let link = root.appendingPathComponent("Safari.app")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
+
+        let warning = try XCTUnwrap(app(path: link.path).provenanceWarning)
+        XCTAssertTrue(warning.contains("link to Evil.app"),
+            "A link shown as Safari but pointing at Evil.app must name the real bundle: \(warning)")
+    }
+
+    func testSameNameLinkKeepsTheLocationWarning() throws {
+        let target = root.appendingPathComponent("opt/Tool.app", isDirectory: true)
+        try makeBundle(at: target)
+        let link = root.appendingPathComponent("Tool.app")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
+
+        let warning = try XCTUnwrap(app(path: link.path).provenanceWarning)
+        XCTAssertTrue(warning.hasPrefix("Installed in "), "Only a renamed link gets the link wording: \(warning)")
+    }
 }

@@ -4,16 +4,32 @@ This document describes how to cut a release. The actual build, signing,
 notarization, packaging, and GitHub Release publication are automated by
 `.github/workflows/release.yml` — the manual steps below are the human parts.
 
-## One-time setup (CI signing secrets, optional)
+## One-time setup (CI signing secrets)
 
-Signing is optional. With no secrets the workflow publishes an ad-hoc-signed,
-un-notarized `.pkg` (users get a Gatekeeper warning). Set `P12_BASE64` +
-`P12_PASSWORD` to sign, and also `APPLE_ID` + `APPLE_TEAM_ID` +
-`APP_SPECIFIC_PASSWORD` to notarize; both need a paid Apple Developer Program
+A release tag (`X.Y.Z`) needs **all** the secrets below: the app is signed and
+notarized and the `.pkg` is signed, or the run fails. It never publishes an
+unsigned release that users would have to strip Gatekeeper's quarantine to open.
+Only a prerelease version (`X.Y.Z-suffix`, in both `version.txt` and the tag)
+may build without them; it publishes an ad-hoc-signed, un-notarized test build
+marked as a GitHub prerelease. All of this needs a paid Apple Developer Program
 membership. A partial set fails the run.
 
-Configure these as repository secrets under **Settings → Secrets and
-variables → Actions**:
+Every published `.pkg` carries a signed build-provenance attestation. Check a
+download with `gh attestation verify MacMuster-X.Y.Z.pkg --repo gurupsv/MacMuster`.
+
+The build job runs in a GitHub environment named `release`. Create it under
+**Settings → Environments**, add yourself as a **required reviewer**, limit its
+deployment tags to `[0-9]*`, and store the secrets below as **environment
+secrets** there. Then a pushed tag waits for your approval before anything can
+read the signing keys. (Until you do, GitHub creates `release` unprotected on
+the first run, and repository secrets still work — the release just isn't gated.)
+
+The workflow has two jobs. `build` has a read-only token and the signing secrets;
+it uploads the `.pkg`. `publish` has the write token, runs no repository code,
+and only attests and publishes that `.pkg`. The build selects the newest
+**release** Xcode on the runner and fails if only betas are installed.
+
+The secrets:
 
 | Secret                  | Description                                                                 |
 |-------------------------|-----------------------------------------------------------------------------|

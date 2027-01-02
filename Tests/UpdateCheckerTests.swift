@@ -230,4 +230,91 @@ final class UpdateCheckerTests: XCTestCase {
                        accuracy: 0.001,
                        "The persisted timestamp must feed the same schedule derivation the view uses")
     }
+
+    // MARK: - L1: release link cannot escape the project's releases path
+
+    func testReleaseURLRejectsDotSegmentsAndEncodings() throws {
+        for hostile in [
+            "https://github.com/gurupsv/MacMuster/releases/../../evil/x",
+            "https://github.com/gurupsv/MacMuster/releases/%2e%2e/%2e%2e/evil/x",
+            "https://github.com/gurupsv/MacMuster/releases/%2E%2E/evil",
+            "https://github.com/gurupsv/MacMuster/releases/./../../evil",
+            "https://github.com/gurupsv/MacMuster/releases%2f..%2fevil",
+            "https://github.com/gurupsv/MacMuster/releasesX",
+            "https://user@github.com/gurupsv/MacMuster/releases/tag/1.0.0",
+            "https://github.com:8443/gurupsv/MacMuster/releases/tag/1.0.0",
+        ] {
+            XCTAssertFalse(UpdateChecker.isReleaseURL(try XCTUnwrap(URL(string: hostile))), hostile)
+            XCTAssertNil(UpdateChecker.parseLatestRelease(from: payload(tag: "9.9.9", url: hostile)), hostile)
+        }
+    }
+
+    func testReleaseURLStillAcceptsRealReleaseLinks() throws {
+        for good in ["https://github.com/gurupsv/MacMuster/releases",
+                     "https://github.com/gurupsv/MacMuster/releases/tag/1.1.1",
+                     "https://github.com/gurupsv/MacMuster/releases/tag/v1.1.1-beta1"] {
+            XCTAssertTrue(UpdateChecker.isReleaseURL(try XCTUnwrap(URL(string: good))), good)
+        }
+    }
+
+    // MARK: - L2: the body is capped while it streams
+
+    func testCollectReturnsTheBytesWithinTheLimit() async throws {
+        let stream = AsyncStream<UInt8> { continuation in
+            for byte in Array("hello".utf8) { continuation.yield(byte) }
+            continuation.finish()
+        }
+        let data = try await UpdateChecker.collect(stream, upTo: 5)
+        XCTAssertEqual(data, Data("hello".utf8))
+    }
+
+    func testCollectStopsReadingPastTheLimit() async throws {
+        // Endless: if `collect` read to the end instead of stopping at the cap, this would hang.
+        let endless = AsyncStream<UInt8>(unfolding: { 0x41 })
+        let data = try await UpdateChecker.collect(endless, upTo: 1_024)
+        XCTAssertNil(data, "More than the limit must be refused, and reading must stop there")
+    }
+
+    // MARK: - L3: a second check joins the one in flight
+
+    func testConcurrentChecksShareOneFetch() async throws {
+        let checker = UpdateChecker.shared
+        let original = checker.fetcher
+        defer { checker.fetcher = original }
+        let counter = FetchCounter()
+        let latest = try release("1.0.0")
+        checker.fetcher = {
+            await counter.increment()
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            return latest
+        }
+
+        async let first = checker.check(current: "1.0.0")
+        async let second = checker.check(current: "1.0.0")
+        let outcomes = await [first, second]
+
+        XCTAssertEqual(outcomes, [.upToDate, .upToDate],
+            "A check started while another runs must report that check's result, not a failure")
+        let fetches = await counter.count
+        XCTAssertEqual(fetches, 1, "Both callers should share one network request")
+    }
+
+    func testCheckRunsAgainOnceTheFirstHasFinished() async throws {
+        let checker = UpdateChecker.shared
+        let original = checker.fetcher
+        defer { checker.fetcher = original }
+        let counter = FetchCounter()
+        let latest = try release("1.0.0")
+        checker.fetcher = { await counter.increment(); return latest }
+
+        _ = await checker.check(current: "1.0.0")
+        _ = await checker.check(current: "1.0.0")
+        let fetches = await counter.count
+        XCTAssertEqual(fetches, 2, "Joining applies only while a check is in flight")
+    }
+}
+
+private actor FetchCounter {
+    private(set) var count = 0
+    func increment() { count += 1 }
 }

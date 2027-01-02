@@ -311,16 +311,30 @@ nonisolated final class ApplicationScanner: @unchecked Sendable {
         "/users", "/system", "/library", "/private", "/volumes",
         "/bin", "/sbin", "/usr", "/etc", "/var", "/tmp", "/dev", "/opt", "/cores", "/network",
         "/system/volumes", "/system/volumes/data",
+        // `/var`, `/tmp` and `/etc` are symlinks into `/private`; their targets are just as broad.
+        "/private/var", "/private/tmp", "/private/etc",
     ]
+
+    /// The data volume's mount point. Firmlinks make `/System/Volumes/Data/Users` the same
+    /// directory as `/Users`, and `realpath` does not map one onto the other.
+    private static let dataVolumePrefix = "/system/volumes/data"
 
     /// True for a reserved system root, or for a strict ancestor of the user's home (`/Users`).
     /// The home directory itself is deliberately still allowed — adding it is a plausible,
     /// explicit choice, and an existing test pins it — although the plain-folder walk then goes
     /// four levels into everything in it.
-    private static func isTooBroadToScan(_ path: String) -> Bool {
-        let lower = path.lowercased()
-        if reservedScanRoots.contains(lower) { return true }
-        return NSHomeDirectory().lowercased().hasPrefix(lower + "/")
+    ///
+    /// Checked under every name the path has, not just the one given: `/System/Volumes/Data/Users`
+    /// (a firmlink alias) and `/Volumes/Macintosh HD/Users` (a symlinked ancestor) both name
+    /// `/Users`, and a restored backup could use either to crawl every home folder.
+    static func isTooBroadToScan(_ path: String) -> Bool {
+        var names = [path.lowercased()]
+        if let resolved = DirectoryWatcher.canonicalPath(path) { names.append(resolved.lowercased()) }
+        names += names.compactMap { name in
+            name.hasPrefix(dataVolumePrefix + "/") ? String(name.dropFirst(dataVolumePrefix.count)) : nil
+        }
+        let home = NSHomeDirectory().lowercased()
+        return names.contains { reservedScanRoots.contains($0) || home.hasPrefix($0 + "/") }
     }
 
     /// Returns the default scan directories. Not cached: `~/Applications` is included only if it
